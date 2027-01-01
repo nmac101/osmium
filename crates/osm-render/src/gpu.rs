@@ -15,7 +15,10 @@ use crate::video::{Frame, YUV_FIX};
 use crate::web::gl as glow;
 use glow::{HasContext, PixelUnpackData};
 use osm_assets::{Image, Resources};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 struct Prog {
     id: glow::Program,
@@ -2695,7 +2698,8 @@ fn body_key(path: &[(f32, f32)], r: f32, grad: &[Rgba; TEX_W], size: (usize, usi
 
 /// Stable's slider cone mesh, vertex = x y z r g b a u v: per segment two quads from the centre line (z=1, u=1-1/128)
 /// out to ±radius (z=0, u=0), plus a full fan at every path point for the round caps/joins (stable fans only the outer side of each turn, which
-/// the depth test makes equivalent).
+/// the depth test makes equivalent). A path that runs over itself (Sliderator's: thousands of points on a few hundred places) gets each
+/// segment and point once: the same triangles again only change the rounding (1/255 on a few pixels).
 pub fn body_mesh(path: &[(f32, f32)], r: f32) -> Vec<f32> {
     const FAN: usize = 48; // 24 steps per half turn (π/24), as stable
     let uc = 1.0 - 1.0 / TEX_W as f32;
@@ -2704,12 +2708,17 @@ pub fn body_mesh(path: &[(f32, f32)], r: f32) -> Vec<f32> {
         let a = j as f32 * std::f32::consts::TAU / FAN as f32;
         (r * a.cos(), r * a.sin())
     });
-    let mut v = Vec::with_capacity((path.len().saturating_sub(1) * 12 + path.len() * FAN * 3) * 9);
+    let bits = |p: (f32, f32)| (p.0.to_bits(), p.1.to_bits());
+    let mut seen = HashSet::with_capacity(path.len());
+    let points: Vec<_> = path.iter().filter(|&&p| seen.insert(bits(p))).collect();
+    let mut drawn = HashSet::with_capacity(path.len());
+    let mut v = Vec::with_capacity(points.len() * (12 + FAN * 3) * 9);
     let mut vert = |x: f32, y: f32, z: f32, u: f32| v.extend([x, y, z, 1.0, 1.0, 1.0, 1.0, u, 0.5]);
     for s in path.windows(2) {
         let (a, b) = (s[0], s[1]);
         let len = (b.0 - a.0).hypot(b.1 - a.1);
-        if len == 0.0 {
+        let (ka, kb) = (bits(a), bits(b));
+        if len == 0.0 || !drawn.insert((ka.min(kb), ka.max(kb))) {
             continue;
         }
         let (nx, ny) = (-(b.1 - a.1) / len * r, (b.0 - a.0) / len * r);
@@ -2727,7 +2736,7 @@ pub fn body_mesh(path: &[(f32, f32)], r: f32) -> Vec<f32> {
             }
         }
     }
-    for &(x, y) in path {
+    for &(x, y) in points {
         for w in fan.windows(2) {
             vert(x, y, 1.0, uc);
             vert(x + w[0].0, y + w[0].1, 0.0, 0.0);
@@ -2745,6 +2754,12 @@ mod tests {
         assert_eq!(
             super::body_mesh(&[(0.0, 0.0), (10.0, 0.0)], 5.0).len(),
             (12 + 288) * 9
+        );
+        // back over itself: nothing new to draw
+        let (a, b) = ((0.0, 0.0), (10.0, 0.0));
+        assert_eq!(
+            super::body_mesh(&[a, b, b, a, b], 5.0),
+            super::body_mesh(&[a, b], 5.0)
         );
         // the fan's rim, vertex by vertex: centre + r·(cos, sin) of each step's two angles
         let v = super::body_mesh(&[(3.0, 4.0)], 5.0);
