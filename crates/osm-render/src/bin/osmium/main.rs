@@ -365,7 +365,7 @@ struct Ctx<'a> {
     bg_loading: std::cell::Cell<bool>,
     /// the map `/np` was last set for, and whether as played
     np_path: RefCell<Option<(PathBuf, bool)>>,
-    goto_set: std::cell::Cell<Option<u32>>,
+    goto_set: std::cell::Cell<Option<(u32, u32)>>,
     preview_audio: RefCell<Option<(u32, osm_audio::Engine, f64)>>,
     /// an import preview's song-select fades (`start_preview`): its level and start (`None`: osu!direct's, full volume as stable's), one
     /// fading out (engine, level), the next waiting for that fade (set, music, start, length), the last tick

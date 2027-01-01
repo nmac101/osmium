@@ -185,7 +185,7 @@ pub(super) fn addon_option(t: &mut Tree, o: crate::extras::addons::OptionDecl) {
 /// osmium's own section, Special: options neither stable nor osu!(lazer) has, then the defaults of a replay's video export (the replay screen's Export button, `osmium --render`).
 pub(super) fn special_section(t: &mut Tree, cfg: &Cfg, skins: &[String]) {
     t.section("Special", 0xf005, "star");
-    // (stable's section order: Graphics, Main menu, Gameplay, Skin)
+    // (stable's section order: Graphics, Main menu, Gameplay, Skin, Online, Maintenance)
     t.sub("Options_TabGraphics", &[], false);
     // osmium's own: the NXUI interface refresh (`nxui`)
     t.check_lit(
@@ -287,6 +287,14 @@ pub(super) fn special_section(t: &mut Tree, cfg: &Cfg, skins: &[String]) {
             ],
         );
     }
+    // osmium's own: beatmap links shown in the osu!direct panel (`beatmap_links`)
+    t.sub("Options_TabOnline", &[], false);
+    t.check_lit(
+        "Open beatmap links in osu!direct",
+        "Shows the beatmap in the osu!direct panel when you click a link to it, instead of opening your browser.",
+        "BeatmapLinksInDirect",
+        true,
+    );
     t.sub("Options_TabMaintenance", &[], false);
     // osmium's own: where song select's beatmaps come from (a dialog over the panel; game binary, `beatmap_source`)
     t.push(

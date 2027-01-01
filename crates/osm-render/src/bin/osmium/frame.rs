@@ -697,7 +697,9 @@ impl Ctx<'_> {
         );
         // Music / master back to their defaults if 0
         if let Some(u) = act.as_deref().and_then(|a| a.strip_prefix("url:")) {
-            open_url(u)
+            if !self.beatmap_link(u, false, &o, now, win.get_size().1 as f32) {
+                open_url(u)
+            }
         }
         if let Some(u) = act
             .as_deref()
@@ -800,9 +802,9 @@ impl Ctx<'_> {
                 }
                 Event::Abort(id) => self.ask_abort(id),
                 // (not while a Player is up: stable's `Player.Instance` check; the dialog still closes)
-                Event::GoTo(set) => {
+                Event::GoTo(set, map) => {
                     if self.screen.get() != Screen::Play {
-                        self.goto_set.set(Some(set))
+                        self.goto_set.set(Some((set, map)))
                     }
                 }
                 Event::Download(m, nv) => self.start_row_download(win, m, nv, false),

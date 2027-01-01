@@ -118,7 +118,8 @@ pub enum Event {
     /// a download's row was clicked: ask to cancel it
     Abort(u64),
     /// the dialog's buttons
-    GoTo(u32),
+    /// (mapset, difficulty or 0)
+    GoTo(u32, u32),
     Download(OnlineMap, bool),
     Url(String),
     /// the Import button of an osu!(stable) set (`respond_import`; `server_file` is its folder)
@@ -144,6 +145,8 @@ struct Response {
     pick: Option<u64>,
     map: OnlineMap,
     x: f32,
+    /// it came up before the panel was shown: it slides in with it (`show` moves every sprite, the dialog's too)
+    slide: bool,
     at: f64,
     buttons: Vec<(String, [u8; 3], f32, f32, Do)>,
     hov: Vec<(bool, f64)>,
@@ -322,11 +325,11 @@ impl Panel {
         list.push((
             "View Listing".into(),
             [255, 69, 0],
-            Do::Url(format!(
-                "{}/beatmapsets/{}",
-                crate::bancho::web("osu"),
-                map.set_id
-            )),
+            Do::Url(if map.beatmap_id > 0 {
+                format!("{}/beatmaps/{}", crate::bancho::web("osu"), map.beatmap_id)
+            } else {
+                format!("{}/beatmapsets/{}", crate::bancho::web("osu"), map.set_id)
+            }),
         ));
         self.open_response(now, x, map, list, h);
     }
@@ -551,6 +554,7 @@ impl Panel {
             pick: None,
             map,
             x,
+            slide: false,
             at: now,
             buttons,
             hov: vec![(false, f64::MIN); n],
@@ -636,7 +640,10 @@ impl Panel {
             self.sounds.push("!select-expand");
             let x = self.x_at(now);
             self.x = (x, x + (120.0 - self.x.1), now, 400.0);
-            self.visible = true
+            self.visible = true;
+            if let Some(r) = self.response.as_mut() {
+                r.slide = true
+            }
         }
     }
 
@@ -830,6 +837,9 @@ impl Panel {
                 .map(|b| self.import_y(r, b, sy, now))
         });
         if let Some(mut r) = self.response.take() {
+            if r.slide {
+                r.x = self.x_at(now)
+            }
             let left = vw - r.x;
             // (scrolled with its stack; the buttons only take the mouse inside the list area then)
             let inside = column.is_none() || in_pane;
@@ -866,7 +876,8 @@ impl Panel {
                         self.sounds.push("!click-short-confirm");
                         match r.buttons[k].4.clone() {
                             Do::GoTo => {
-                                self.events.push(Event::GoTo(r.map.set_id));
+                                self.events
+                                    .push(Event::GoTo(r.map.set_id, r.map.beatmap_id));
                                 close = true
                             }
                             Do::Download(nv) => {
@@ -1159,7 +1170,7 @@ impl Panel {
         if let (Some(t), Some(rsp)) = (column, self.response.as_ref()) {
             // each: the dialog's artist (12 bold Orchid) / title (12 bold) / "by" (12) lines, STACK_STEP apart, fading in with the dialog
             let (left, a, t0) = (vw - rsp.x, prog(now, rsp.at, 100.0), rsp.at);
-            let tw = text_w(rsp.x);
+            let tw = text_w(if rsp.slide { 120.0 } else { rsp.x });
             // the dialog's image + buttons block on screen: an entry moving down through it (a replaced dialog's text on its way to its
             // slot) passes behind it, hidden there
             let (fold, dy) = rsp.unfold(sy, now);
@@ -1413,7 +1424,10 @@ impl Panel {
     ) {
         let r = cv.h as f32 / 480.0;
         let left = cv.w as f32 / r - rsp.x;
-        let (m, tw) = (rsp.map.clone(), text_w(rsp.x));
+        let (m, tw) = (
+            rsp.map.clone(),
+            text_w(if rsp.slide { 120.0 } else { rsp.x }),
+        );
         if text {
             self.marquee(
                 cv,
@@ -1780,6 +1794,32 @@ mod tests {
             [Event::Download(map, false), Event::Closed]
         );
         assert!(p.responding().is_none() && p.take_sounds().contains(&"!click-short-confirm"));
+    }
+
+    #[test]
+    fn a_dialog_slides_in_with_a_hidden_panel() {
+        let skin = SkinLookup {
+            beatmap_dir: None,
+            skin_dir: None,
+            builtin: &[],
+            hires: true,
+        };
+        let mut p = Panel::new(&skin, &[]);
+        let mut map =
+            OnlineMap::parse("1 x.osz|a|t|c|1|9|2024-05-01 13:04:05|1011011|5|0|0|0|").unwrap();
+        map.beatmap_id = 75;
+        let mut i = frame(&[], (0.0, 0.0));
+        p.update(0.0, &i);
+        // looked up from a link, outside osu!direct: the panel opens for it
+        p.respond(1000.0, map, true, false);
+        i.responding = true;
+        p.update(1000.0, &i);
+        assert!(p.visible && p.response.as_ref().unwrap().x == 2.0);
+        p.update(1400.0, &i);
+        let r = p.response.as_ref().unwrap();
+        assert_eq!(r.x, 120.0);
+        // (a looked up difficulty: its own listing)
+        assert!(matches!(&r.buttons.last().unwrap().4, Do::Url(u) if u.ends_with("/beatmaps/75")));
     }
 
     #[test]

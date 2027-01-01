@@ -987,6 +987,8 @@ pub struct Chat {
     /// 0 hidden, 1 chat, 2 chat + users; the state before; when it last toggled
     vis: u8,
     last_vis: u8,
+    /// the host wants an extended chat back at its normal size (the osu!direct panel is under it)
+    pub shrink: bool,
     toggled: f64,
     /// the bottom part: shown since; alpha; y offset
     bottom: Fade,
@@ -1200,6 +1202,7 @@ impl Chat {
             emoji: HashMap::new(),
             vis: 0,
             last_vis: 0,
+            shrink: false,
             toggled: f64::MIN,
             bottom: Fade::new(false),
             bottom_y: Mover::new((0.0, 80.0)),
@@ -3243,6 +3246,9 @@ impl Chat {
                 f.keys_taken = true
             }
         }
+        if std::mem::take(&mut self.shrink) && self.vis == 2 {
+            self.set_vis(1, i, now, &mut f)
+        }
         if !self.allowed(self.vis, i) && self.visible() {
             self.hide(i, now, &mut f)
         }
@@ -3938,7 +3944,8 @@ impl Chat {
         None
     }
 
-    /// stable's `HandleLink`, for what the port has: channels join, web links open (beatmap links too: osu!direct pickup isn't here).
+    /// stable's `HandleLink`, for what the port has: channels join, web links go to the host (`Out::Url`), which
+    /// shows a beatmap's in osu!direct.
     fn handle_link(&mut self, url: &str, cfg: &mut Cfg, now: f64, f: &mut Frame) {
         if let Some(rest) = url.strip_prefix("osu://") {
             let parts: Vec<&str> = rest.split('/').collect();
@@ -3961,7 +3968,7 @@ impl Chat {
                         ))
                     }
                 }
-                // shortcut: osu://b, s, dl, spectate need osu!direct pickups / spectating; opened as web pages where they have one
+                // shortcut: osu://spectate does nothing, until spectating is ported
                 "b" | "s" | "dl" => {
                     if let Some(id) = parts.get(1) {
                         f.out.push(Out::Url(format!(

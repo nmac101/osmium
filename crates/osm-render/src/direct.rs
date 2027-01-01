@@ -41,10 +41,11 @@ pub use sources::{
 };
 
 /// A beatmap mirror osu!direct searches and downloads from instead of the bancho server (no login sent): its search endpoint
-/// (stable's `osu-search.php` answer format; `r=&q=&m=&p=` appended) and download prefix (`<set>`, `<set>n` without video, appended).
+/// (stable's `osu-search.php` answer format; `r=&q=&m=&p=` appended), its lookup of one set (`osu-search-set.php`: `s=` / `b=` / `c=`) and download prefix (`<set>`, `<set>n` without video, appended).
 #[derive(Debug, PartialEq)]
 pub struct Mirror {
     pub search: String,
+    pub lookup: String,
     pub download: String,
 }
 
@@ -77,11 +78,13 @@ pub fn parse_mirror(raw: &str) -> Result<Mirror, String> {
     Ok(if host == "mirror.hinamizawa.ai" {
         Mirror {
             search: format!("{s}/api/v1/aeris/search"),
+            lookup: format!("{s}/api/v1/aeris/search-set"),
             download: format!("{s}/api/v1/hinai/d/"),
         }
     } else {
         Mirror {
             search: format!("{s}/web/osu-search.php"),
+            lookup: format!("{s}/web/osu-search-set.php"),
             download: format!("{s}/d/"),
         }
     })
@@ -224,6 +227,8 @@ pub struct OnlineMap {
     pub set_id: u32,
     pub thread_id: u32,
     pub post_id: u32,
+    /// the difficulty it was looked up by (0: none)
+    pub beatmap_id: u32,
     pub has_video: bool,
     pub has_storyboard: bool,
     pub size: u64,
@@ -260,6 +265,7 @@ impl OnlineMap {
             set_id: g(7)?.parse().ok()?,
             thread_id: g(8)?.parse().ok()?,
             post_id: 0,
+            beatmap_id: 0,
             has_video,
             has_storyboard: g(10)? == "1",
             size: g(11)?.parse().ok()?,
@@ -2244,6 +2250,7 @@ mod tests {
             m,
             Mirror {
                 search: "https://osu.example.com/web/osu-search.php".into(),
+                lookup: "https://osu.example.com/web/osu-search-set.php".into(),
                 download: "https://osu.example.com/d/".into()
             }
         );

@@ -803,7 +803,9 @@ pub(crate) fn run_menu(
                 menu::Action::Banner => {
                     if !ctx.chat.borrow().visible() {
                         if let Some(u) = m.banner_clicked(now) {
-                            open_url(&u)
+                            if !ctx.beatmap_link(&u, false, &ctx.opts.borrow(), now, h as f32) {
+                                open_url(&u)
+                            }
                         }
                     }
                 }
@@ -1205,13 +1207,19 @@ pub(crate) fn run_menu(
         } else if std::mem::take(&mut open_select) {
             loop {
                 // the beatmap dialog's "Go to map": song select (again) on that set
-                if let Some(set) = ctx.goto_set.take() {
+                if let Some((set, map)) = ctx.goto_set.take() {
                     let path = ctx
                         .sets
                         .borrow()
                         .iter()
                         .flatten()
-                        .find(|d| d.ids[1] as u32 == set)
+                        .find(|d| {
+                            if map > 0 {
+                                d.ids[0] as u32 == map
+                            } else {
+                                d.ids[1] as u32 == set
+                            }
+                        })
                         .map(|d| d.path.clone());
                     if let Some(p) = path {
                         loader.request(&p, true);

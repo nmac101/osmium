@@ -51,6 +51,35 @@ impl Ctx<'_> {
         self.pickup_query(&format!("b={id}"), now, h)
     }
 
+    /// A clicked link, shown in the beatmap dialog if it is a beatmap's (false: not handled, open it). `chat`: from the chat, where
+    /// stable does it for supporters; osmium does it for everyone, wherever the link is (`beatmap_links`).
+    /// shortcut: stable's chat also looks up forum topic / post links and, in song select, selects a map you have; port them for LEGACY=1
+    pub(crate) fn beatmap_link(
+        &self,
+        url: &str,
+        chat: bool,
+        o: &Options,
+        now: f64,
+        h: f32,
+    ) -> bool {
+        use osm_render::extras::beatmap_links;
+        let all = beatmap_links::on(&o.cfg);
+        if !all && !(chat && osm_render::bancho::supporter()) {
+            return false;
+        }
+        let server = osm_render::bancho::server().unwrap_or("ppy.sh");
+        let Some((kind, id)) = beatmap_links::parse(url, server, !all) else {
+            return false;
+        };
+        let miss = if all {
+            Miss::Open(url.to_string())
+        } else {
+            Miss::Say("ChatEngine_CouldntFindThisBeatmap")
+        };
+        self.pickup_send(&format!("{kind}={id}"), miss, o, now, h);
+        true
+    }
+
     fn pickup_query(&self, query: &str, now: f64, h: f32) {
         let supporter = osm_render::bancho::supporter();
         if !supporter {
@@ -58,32 +87,50 @@ impl Ctx<'_> {
             self.notes.borrow_mut().show_default(&s, now, h);
             return;
         }
+        self.pickup_send(
+            query,
+            Miss::Say("ScoreManager_DontHaveBeatmap"),
+            &self.opts.borrow(),
+            now,
+            h,
+        )
+    }
+
+    /// Ask for the map: the mirror (if one is set, as osu!direct's downloads), then the bancho server.
+    fn pickup_send(&self, query: &str, miss: Miss, o: &Options, now: f64, h: f32) {
         self.notice
             .borrow_mut()
             .show("Looking up beatmap...", 1000.0, now, h);
-        let url = {
-            let o = self.opts.borrow();
+        let mirror = osm_render::direct::mirror().map(|m| format!("{}?{query}", m.lookup));
+        let own = osm_render::bancho::server().map(|_| {
             format!(
                 "{}/web/osu-search-set.php?u={}&h={}&{query}",
                 osm_render::bancho::web("osu"),
                 osm_render::leaderboard::url_encode(o.cfg.str("Username").unwrap_or("")),
                 o.password.clone().unwrap_or_default()
             )
-        };
+        });
+        let beatmap_id = query
+            .strip_prefix("b=")
+            .and_then(|b| b.parse().ok())
+            .unwrap_or(0);
         let tx = self.pickup.0.clone();
         std::thread::spawn(move || {
-            let body = osu_get(&url)
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default();
-            // an answer that doesn't parse throws in stable's callback: neither the dialog nor the notice
-            let found = if body.is_empty() {
-                Some(None)
-            } else {
-                osm_render::direct::OnlineMap::parse(&body).map(Some)
-            };
-            if let Some(f) = found {
-                let _ = tx.send(Pickup::Found(f));
-            }
+            let text = |b: Option<Vec<u8>>| b.and_then(|b| String::from_utf8(b).ok());
+            let parse = |b: &String| osm_render::direct::OnlineMap::parse(b);
+            let mut body = String::new();
+            let found = mirror
+                .and_then(|u| parse(&text(http_get(&u))?))
+                .or_else(|| {
+                    body = text(osu_get(&own?)).unwrap_or_default();
+                    parse(&body)
+                });
+            let _ = tx.send(match found {
+                Some(m) => Pickup::Found(osm_render::direct::OnlineMap { beatmap_id, ..m }),
+                // an answer that doesn't parse throws in stable's callback: neither the dialog nor the notice
+                None if !body.is_empty() && matches!(miss, Miss::Say(_)) => return,
+                None => Pickup::Missing(miss),
+            });
         });
     }
 
@@ -92,11 +139,18 @@ impl Ctx<'_> {
         let h = win.get_size().1 as f32;
         for p in self.pickup.1.try_iter().collect::<Vec<_>>() {
             match p {
-                Pickup::Found(Some(m)) => self.respond_online(now, m),
-                Pickup::Found(None) => {
-                    let s = self.opts.borrow().l("ScoreManager_DontHaveBeatmap");
+                Pickup::Found(m) => {
+                    // (osmium's: the panel would be under an extended chat)
+                    if osm_render::extras::beatmap_links::on(&self.opts.borrow().cfg) {
+                        self.chat.borrow_mut().shrink = true
+                    }
+                    self.respond_online(now, m)
+                }
+                Pickup::Missing(Miss::Say(key)) => {
+                    let s = self.opts.borrow().l(key);
                     self.notes.borrow_mut().show_default(&s, now, h)
                 }
+                Pickup::Missing(Miss::Open(url)) => open_url(&url),
                 Pickup::BigThumb(set, img) => {
                     let pv = self
                         .preview_audio
@@ -293,7 +347,12 @@ impl Ctx<'_> {
                         .show(&text, colour, ms, action, now, h)
                 }
                 Out::Massive(t, ms) => self.notice.borrow_mut().show(&t, ms, now, h),
-                Out::Url(u) => open_url(&u),
+                Out::Url(u) => {
+                    drop(ui);
+                    if !self.beatmap_link(&u, true, o, now, h) {
+                        open_url(&u)
+                    }
+                }
                 Out::Profile(id, extras) => {
                     drop(ui);
                     self.profile_for(id, extras, o)
@@ -1214,9 +1273,16 @@ impl OnlineUi {
     }
 }
 
-/// `Ctx::pickup` messages: the lookup's answer (None: nothing found), the dialog's large thumbnail and preview file.
+/// What a lookup that finds nothing does: a notification (its string's key), or the link opens in the browser.
+pub(crate) enum Miss {
+    Say(&'static str),
+    Open(String),
+}
+
+/// `Ctx::pickup` messages: the lookup's answer, the dialog's large thumbnail and preview file.
 pub(crate) enum Pickup {
-    Found(Option<osm_render::direct::OnlineMap>),
+    Found(osm_render::direct::OnlineMap),
+    Missing(Miss),
     BigThumb(u32, Option<osm_assets::Image>),
     Preview(u32, Option<PathBuf>),
 }
