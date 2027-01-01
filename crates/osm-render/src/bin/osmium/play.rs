@@ -913,7 +913,7 @@ pub(crate) fn game(
     let first_note = session.mania_notes().first().map_or(first, |n| n.start);
     let sb = osm_beatmap::storyboard::parse(&src, osb.as_deref());
     // the play starts at −lead-in; a long intro gets a skip button instead of being cut
-    let preempt = first - session.t_start - 1;
+    let preempt = first.wrapping_sub(session.t_start).wrapping_sub(1);
     let song_start = osm_render::skip::song_start_in(&bm, preempt, sb.earliest, mania);
     // a start time past the lead-in: the song starts 5 ms after it, no intro to skip
     // (a test play starts at its time when that is past the lead-in's length, else from the lead-in)
@@ -964,6 +964,8 @@ pub(crate) fn game(
     let skip_boundary = skip.as_ref().map_or(0, |s| s.target);
     // outro skip: offered, used
     let mut outro_skip = (false, false);
+    // (an ordinary map's judging starts within a second of the song's start anyway)
+    session.start_from(song_start - 1000, first_note);
     let song_start = song_start as f64;
     // the Player loads in the background while song select's outro plays: music, storyboard samples and textures on threads,
     // the song waits for all three. Opening them here froze the first frame 70-370 ms and ate the outro.
@@ -4606,7 +4608,9 @@ pub(crate) fn game(
                     }])
                 }
             }
-            if fail.is_some() || t > session.t_end {
+            // (a last end near the int limit wraps, as in stable: passed at once, but the objects still play until the results)
+            let wrapped = session.t_end < session.t_start;
+            if fail.is_some() || t > session.t_end && (!wrapped || t >= sb.end - 500) {
                 done = true
             }
         }

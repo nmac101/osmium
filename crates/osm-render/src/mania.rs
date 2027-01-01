@@ -1360,6 +1360,13 @@ fn tint(c: Rgba) -> [f32; 3] {
     [c.0, c.1, c.2].map(|v| v as f32 / 255.0)
 }
 
+/// The part of a repeating body from `top` to `bottom` worth drawing: its top and bottom, and the texture row (`row` at `top`) it starts at.
+fn body_rows(top: f64, bottom: f64, row: f64, tex_h: f64) -> (f32, f32, f32) {
+    let y = top.max(-2000.0);
+    let row = (row + (y - top) * 1.6).rem_euclid(tex_h);
+    (y as f32, bottom.min(2500.0) as f32, row as f32)
+}
+
 /// Push a textured quad covering virtual rect (x0, y0)-(x1, y1); `flip` mirrors the texture vertically, `uv_v` = the texture rows shown.
 #[allow(clippy::too_many_arguments)]
 fn quad(
@@ -2219,8 +2226,10 @@ impl crate::Scene {
                             _ => 0.0,
                         }
                         .trunc();
-                        let mut row = top_row;
-                        let mut y = y0;
+                        // only what can reach the screen (an Aspire map's body can be millions of px long, past f32 steps); the margin
+                        // leaves room for the fail animation's turn
+                        let (y, y1, row) = body_rows(top, bottom, top_row as f64, tex_h as f64);
+                        let (mut y, mut row) = (y, row);
                         while y < y1 - 1e-3 {
                             let r0 = row.rem_euclid(tex_h);
                             let take = (tex_h - r0).min((y1 - y) * 1.6);
@@ -2970,6 +2979,15 @@ impl crate::Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_body_draws_only_near_the_screen() {
+        assert_eq!(body_rows(100.0, 300.0, 5.0, 32.0), (100.0, 300.0, 5.0));
+        // 1e9 px above the screen: starts at -2000, in step with the texture
+        let (y, y1, row) = body_rows(-1e9, 300.0, 0.0, 32.0);
+        assert_eq!((y, y1), (-2000.0, 300.0));
+        assert!((row as f64 - ((1e9 - 2000.0) * 1.6f64).rem_euclid(32.0)).abs() < 1e-3);
+    }
 
     #[test]
     fn an_upside_down_stage_moves_sprites_but_only_flip_turns_them_over() {

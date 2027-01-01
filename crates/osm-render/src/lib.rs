@@ -143,6 +143,8 @@ struct Obj {
     combo_no: i32,
     new_combo: bool,
     slider: Option<SliderInfo>,
+    /// a slider of too many different points to draw anew each frame: it doesn't snake out (snaking in only adds to what is drawn)
+    keeps_body: bool,
     spinner: bool,
     /// rotations required to clear
     req: i32,
@@ -357,11 +359,20 @@ fn kiai_timeline(bm: &Beatmap, mods: i32, last: i32) -> (Vec<(i32, i32)>, Vec<(i
     let mut beats = vec![];
     for (i, p) in red.iter().enumerate() {
         let end = red.get(i + 1).map_or(last as f64 + 1000.0, |n| n.time);
+        let len = (p.beat_length * 0.75 * 100.0 / rate) as i32;
+        if p.beat_length < 1.0 {
+            // stable looks for a new beat once an update, however many passed: every ms has one (Aspire maps go down to 1e-300 ms a beat)
+            for k in &kiai {
+                let (from, to) = (p.time.ceil() as i32, end.ceil() as i32);
+                beats.extend((from.max(k.0)..to.min(k.1)).map(|t| (t, len)))
+            }
+            continue;
+        }
         let mut bt = p.time;
         while bt < end {
             let t = bt.ceil() as i32;
             if kiai.iter().any(|k| (k.0..k.1).contains(&t)) {
-                beats.push((t, (p.beat_length * 0.75 * 100.0 / rate) as i32))
+                beats.push((t, len))
             }
             bt += p.beat_length;
         }
@@ -590,6 +601,15 @@ impl Scene {
                     combo_ix_plain: ci_plain,
                     combo_no: n,
                     new_combo: new_combo || i == 0,
+                    keeps_body: slider.as_ref().is_some_and(|s| {
+                        const MOST: usize = 1500;
+                        s.path.len() > MOST && {
+                            let bits = |p: &(f32, f32)| (p.0.to_bits(), p.1.to_bits());
+                            let places: std::collections::HashSet<_> =
+                                s.path.iter().map(bits).collect();
+                            places.len() > MOST
+                        }
+                    }),
                     slider,
                     spinner: matches!(h.kind, Kind::Spinner { .. }),
                     req: if matches!(h.kind, Kind::Spinner { .. }) {
@@ -1426,6 +1446,12 @@ mod tests {
             (1000, 250),
             "DT shortens the flash"
         );
+        // next to no time a beat: one each ms, and it ends
+        let bm = osm_beatmap::parse("osu file format v14\n[TimingPoints]\n0,1E-298,4,1,0,100,1,0\n1000,1E-298,4,1,0,100,1,1\n1003,500,4,1,0,100,1,0\n[HitObjects]\n256,192,3000,1,0,0:0:0:0:\n");
+        assert_eq!(
+            kiai_timeline(&bm, 0, 3000).1,
+            [(1000, 0), (1001, 0), (1002, 0)]
+        );
     }
 
     #[test]
@@ -1462,6 +1488,9 @@ mod tests {
             "off: the whole body"
         );
         s.snaking_out = true;
+        s.objs[i].keeps_body = true;
+        assert_eq!(s.body_path(i, sl.start, &sl, mid).len(), sl.path.len());
+        s.objs[i].keeps_body = false;
         assert_eq!(s.body_path(i, sl.start, &sl, mid)[0], sl.ball_at(mid));
         // a missed head still snakes out (stable's ball moves anyway), except under the Lazer mod
         s.head_hit[i] = Some((sl.start, false));

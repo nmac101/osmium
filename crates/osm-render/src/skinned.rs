@@ -1616,6 +1616,10 @@ impl Scene {
         sl: &'a osm_beatmap::slider::SliderInfo,
         t: i32,
     ) -> std::borrow::Cow<'a, [(f32, f32)]> {
+        // a slider whose whole curve was cut off has no body in stable
+        if sl.path.len() < 2 && sl.lazer.is_none() {
+            return (&[][..]).into();
+        }
         if self.snaked_out(oi, t) {
             // cut exactly at the ball (frozen with it at a fail), as osu!(lazer) does
             let (pass, d) = sl.ball_distance(self.judged.fail.map_or(t, |f| t.min(f)));
@@ -1650,6 +1654,9 @@ impl Scene {
     /// not the head was hit (stable has no slider head accuracy). The Lazer mod: on, as lazer has it by default, and only once the
     /// head was hit (osu!(lazer) keeps a missed head's body whole).
     fn snaked_out(&self, oi: usize, t: i32) -> bool {
+        if self.objs[oi].keeps_body {
+            return false;
+        }
         if self.mods & crate::modselect::LAZER != 0 {
             self.head_hit[oi].is_some_and(|h| h.1 && h.0 <= t)
         } else {

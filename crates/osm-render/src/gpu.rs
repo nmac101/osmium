@@ -20,6 +20,43 @@ use std::{
     sync::Arc,
 };
 
+/// A body target: framebuffer, colour texture, depth buffer, size.
+type BodyTarget = (
+    glow::Framebuffer,
+    glow::Texture,
+    glow::Renderbuffer,
+    usize,
+    usize,
+);
+
+/// A long slider body (Aspire's have up to hundreds of thousands of points) in a target of its own, kept with its depth from frame to
+/// frame: while it snakes in it only gets longer, so each frame draws just the new part over what is there.
+struct Growing {
+    target: BodyTarget,
+    path: Vec<(f32, f32)>,
+    radius: f32,
+    grad: [Rgba; TEX_W],
+    last: u64,
+}
+
+impl Growing {
+    /// Bodies with this many points get one, as long as there are fewer than `MAX` (a target is a whole screen).
+    const POINTS: usize = 512;
+    const MAX: usize = 8;
+
+    /// The point to go on from when `path` is this one's path, grown or the same (its last point is where the snaking was cut).
+    fn grown(&self, path: &[(f32, f32)], r: f32, grad: &[Rgba; TEX_W]) -> Option<usize> {
+        let n = self.path.len() - 1;
+        if self.radius != r || self.grad != *grad || path.len() <= n || path[..n] != self.path[..n]
+        {
+            return None;
+        }
+        let from = path[n - 1];
+        let len = |p: (f32, f32)| (p.0 - from.0).hypot(p.1 - from.1);
+        (path.len() > n + 1 || len(path[n]) >= len(self.path[n])).then_some(n - 1)
+    }
+}
+
 struct Prog {
     id: glow::Program,
     proj: glow::UniformLocation,
@@ -52,13 +89,9 @@ pub struct Gpu {
     white: glow::Texture,
     grad: glow::Texture,
     /// slider-body target: colour texture + 16-bit depth, sized to the frame
-    body: Option<(
-        glow::Framebuffer,
-        glow::Texture,
-        glow::Renderbuffer,
-        usize,
-        usize,
-    )>,
+    body: Option<BodyTarget>,
+    /// targets of long bodies still snaking in (see `Growing`)
+    growing: Vec<Growing>,
     /// the draw list's current clip as a GL scissor box (x, y from the bottom, w, h), restored after a slider body's own scissor
     clip: Option<[i32; 4]>,
     /// YUV -> RGBA program (its plane sampler / size uniforms), and the current video's textures
@@ -954,6 +987,7 @@ impl Gpu {
                 white,
                 grad,
                 body: None,
+                growing: vec![],
                 clip: None,
                 yuv,
                 video: None,
@@ -1473,8 +1507,30 @@ impl Gpu {
                     if x0 >= x1 || y0 >= y1 {
                         continue;
                     }
-                    let key = body_key(path, *radius, tex, (w, h));
                     let frame_no = self.frame_no;
+                    if path.len() >= Growing::POINTS {
+                        if let Some((slot, from, t)) = self.grow(path, *radius, tex, (w, h)) {
+                            let new = &path[from.unwrap_or(0)..];
+                            if !new.is_empty() {
+                                ops.push(Op::Body {
+                                    path: new,
+                                    radius: *radius,
+                                    grad: tex,
+                                    bounds: [x0, y0, x1, y1],
+                                    store: None,
+                                    grow: Some((slot, from.is_none())),
+                                });
+                            }
+                            let v = |x: f32, y: f32| {
+                                let (r, g, b) = (tint[0], tint[1], tint[2]);
+                                [x, y, r, g, b, *alpha, x / w as f32, 1.0 - y / h as f32]
+                            };
+                            let (a, b, c, d) = (v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1));
+                            quads(&mut ops, &mut verts, t, *additive, &[a, b, c, a, c, d]);
+                            continue;
+                        }
+                    }
+                    let key = body_key(path, *radius, tex, (w, h));
                     let e = self.bodies.entry(key).or_insert((None, 0));
                     // a body drawn the frame before as well (not one still snaking in) keeps its pixels from now on
                     let store = e.0.is_none() && e.1 + 1 == frame_no;
@@ -1515,6 +1571,7 @@ impl Gpu {
                                 grad: tex,
                                 bounds: [x0, y0, x1, y1],
                                 store: store.then_some(key),
+                                grow: None,
                             });
                             t
                         }
@@ -1788,8 +1845,10 @@ impl Gpu {
                         grad,
                         bounds,
                         store,
+                        grow,
                     } => {
-                        let kept = self.body(w, h, path, *radius, grad, *bounds, store.is_some());
+                        let kept =
+                            self.body(w, h, path, *radius, grad, *bounds, store.is_some(), *grow);
                         if let (Some(k), Some(t)) = (store, kept) {
                             if let Some(e) = self.bodies.get_mut(k) {
                                 e.0 = Some(t)
@@ -1937,6 +1996,13 @@ impl Gpu {
             }
             keep
         });
+        let (used, gone) = std::mem::take(&mut self.growing)
+            .into_iter()
+            .partition(|g| g.last == frame_no);
+        self.growing = used;
+        for g in Vec::<Growing>::from(gone) {
+            self.delete_body_target(g.target)
+        }
     }
 
     /// The atlas page side for this GL.
@@ -2485,43 +2551,91 @@ void main(void) {
 
     /// The slider-body target (colour texture + 16-bit depth), sized to the frame.
     fn body_target(&mut self, w: usize, h: usize) -> glow::Texture {
-        unsafe {
-            let gl = &self.gl;
-            if !matches!(self.body, Some((.., bw, bh)) if (bw, bh) == (w, h)) {
-                if let Some((f, t, rb, ..)) = self.body.take() {
-                    gl.delete_framebuffer(f);
-                    gl.delete_texture(t);
-                    gl.delete_renderbuffer(rb)
-                }
-                let t = texture(gl, w as u32, h as u32, None);
-                let f = gl.create_framebuffer().expect("fbo");
-                let rb = gl.create_renderbuffer().expect("rb");
-                gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-                gl.renderbuffer_storage(
-                    glow::RENDERBUFFER,
-                    glow::DEPTH_COMPONENT16,
-                    w as i32,
-                    h as i32,
-                );
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(f));
-                gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    Some(t),
-                    0,
-                );
-                gl.framebuffer_renderbuffer(
-                    glow::FRAMEBUFFER,
-                    glow::DEPTH_ATTACHMENT,
-                    glow::RENDERBUFFER,
-                    Some(rb),
-                );
-                gl.bind_framebuffer(glow::FRAMEBUFFER, self.out);
-                self.body = Some((f, t, rb, w, h));
+        if !matches!(self.body, Some((.., bw, bh)) if (bw, bh) == (w, h)) {
+            if let Some(b) = self.body.take() {
+                self.delete_body_target(b)
             }
+            self.body = Some(self.new_body_target(w, h));
         }
         self.body.unwrap().1
+    }
+
+    fn new_body_target(&self, w: usize, h: usize) -> BodyTarget {
+        unsafe {
+            let gl = &self.gl;
+            let t = texture(gl, w as u32, h as u32, None);
+            let f = gl.create_framebuffer().expect("fbo");
+            let rb = gl.create_renderbuffer().expect("rb");
+            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
+            gl.renderbuffer_storage(
+                glow::RENDERBUFFER,
+                glow::DEPTH_COMPONENT16,
+                w as i32,
+                h as i32,
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(f));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(t),
+                0,
+            );
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::RENDERBUFFER,
+                Some(rb),
+            );
+            gl.bind_framebuffer(glow::FRAMEBUFFER, self.out);
+            (f, t, rb, w, h)
+        }
+    }
+
+    fn delete_body_target(&self, (f, t, rb, ..): BodyTarget) {
+        unsafe {
+            self.gl.delete_framebuffer(f);
+            self.gl.delete_texture(t);
+            self.gl.delete_renderbuffer(rb)
+        }
+    }
+
+    /// The `Growing` target for a long body: its index, the point to draw on from (None: all of it, over a cleared target) and its
+    /// texture. None: no room for another.
+    fn grow(
+        &mut self,
+        path: &[(f32, f32)],
+        r: f32,
+        grad: &[Rgba; TEX_W],
+        size: (usize, usize),
+    ) -> Option<(usize, Option<usize>, glow::Texture)> {
+        let last = self.frame_no;
+        for (i, g) in self.growing.iter_mut().enumerate() {
+            if (g.target.3, g.target.4) != size {
+                continue;
+            }
+            if let Some(mut from) = g.grown(path, r, grad) {
+                if g.path == path {
+                    from = path.len()
+                }
+                g.path.truncate(from);
+                g.path.extend_from_slice(&path[from..]);
+                g.last = last;
+                return Some((i, Some(from), g.target.1));
+            }
+        }
+        if self.growing.len() >= Growing::MAX {
+            return None;
+        }
+        let target = self.new_body_target(size.0, size.1);
+        self.growing.push(Growing {
+            target,
+            path: path.to_vec(),
+            radius: r,
+            grad: *grad,
+            last,
+        });
+        Some((self.growing.len() - 1, None, target.1))
     }
 
     /// Render a slider body's cone mesh into the body target, within `bounds` (screen px); `keep`: also returns a texture of its own
@@ -2535,9 +2649,15 @@ void main(void) {
         grad: &[Rgba; TEX_W],
         bounds: [f32; 4],
         keep: bool,
+        grow: Option<(usize, bool)>,
     ) -> Option<glow::Texture> {
-        self.body_target(w, h);
-        let (fbo, ..) = self.body.unwrap();
+        let (fbo, clear) = match grow {
+            Some((slot, clear)) => (self.growing[slot].target.0, clear),
+            None => {
+                self.body_target(w, h);
+                (self.body.unwrap().0, true)
+            }
+        };
         let mut kept = None;
         unsafe {
             let gl = &self.gl;
@@ -2568,14 +2688,21 @@ void main(void) {
                 PixelUnpackData::Slice(Some(&px)),
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear_depth_f32(1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            if clear {
+                // (one that grows gets past today's bounds)
+                if grow.is_some() {
+                    gl.disable(glow::SCISSOR_TEST)
+                }
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear_depth_f32(1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+                gl.enable(glow::SCISSOR_TEST)
+            }
             gl.disable(glow::BLEND);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
             gl.use_program(Some(self.p3.id));
-            let v = body_mesh(path, r);
+            let v = body_mesh(path, r, bounds);
             self.attribs(self.mesh_vbo, &[3, 4, 2]);
             gl.buffer_data_u8_slice(
                 glow::ARRAY_BUFFER,
@@ -2625,6 +2752,8 @@ enum Op<'a> {
         grad: &'a [Rgba; TEX_W],
         bounds: [f32; 4],
         store: Option<u64>,
+        /// into this `Growing`'s target instead (cleared first?)
+        grow: Option<(usize, bool)>,
     },
     Bloom {
         mag: f32,
@@ -2700,17 +2829,46 @@ fn body_key(path: &[(f32, f32)], r: f32, grad: &[Rgba; TEX_W], size: (usize, usi
 /// out to ±radius (z=0, u=0), plus a full fan at every path point for the round caps/joins (stable fans only the outer side of each turn, which
 /// the depth test makes equivalent). A path that runs over itself (Sliderator's: thousands of points on a few hundred places) gets each
 /// segment and point once: the same triangles again only change the rounding (1/255 on a few pixels).
-pub fn body_mesh(path: &[(f32, f32)], r: f32) -> Vec<f32> {
+/// Only what reaches into `bounds` (x0, y0, x1, y1): most of an Aspire slider can lie off the screen.
+pub fn body_mesh(path: &[(f32, f32)], r: f32, bounds: [f32; 4]) -> Vec<f32> {
     const FAN: usize = 48; // 24 steps per half turn (π/24), as stable
+                           // a long path's points less than 0.1 px on from the last one kept don't show (stable joins a curve's pieces up to 6 units long)
+    let thin: Vec<_>;
+    let path = if path.len() < Growing::POINTS {
+        path
+    } else {
+        let mut last = (f32::NAN, f32::NAN);
+        thin = path
+            .iter()
+            .enumerate()
+            .filter(|&(i, p)| {
+                let near = (p.0 - last.0).hypot(p.1 - last.1) < 0.1;
+                let keep = !near || i == path.len() - 1;
+                if keep {
+                    last = *p
+                }
+                keep
+            })
+            .map(|(_, p)| *p)
+            .collect();
+        &thin
+    };
     let uc = 1.0 - 1.0 / TEX_W as f32;
     // every point's fan turns through the same angles
     let fan: [(f32, f32); FAN + 1] = std::array::from_fn(|j| {
         let a = j as f32 * std::f32::consts::TAU / FAN as f32;
         (r * a.cos(), r * a.sin())
     });
+    let [x0, y0, x1, y1] = [bounds[0] - r, bounds[1] - r, bounds[2] + r, bounds[3] + r];
+    let inside = |a: (f32, f32), b: (f32, f32)| {
+        a.0.max(b.0) >= x0 && a.0.min(b.0) <= x1 && a.1.max(b.1) >= y0 && a.1.min(b.1) <= y1
+    };
     let bits = |p: (f32, f32)| (p.0.to_bits(), p.1.to_bits());
     let mut seen = HashSet::with_capacity(path.len());
-    let points: Vec<_> = path.iter().filter(|&&p| seen.insert(bits(p))).collect();
+    let points: Vec<_> = path
+        .iter()
+        .filter(|&&p| inside(p, p) && seen.insert(bits(p)))
+        .collect();
     let mut drawn = HashSet::with_capacity(path.len());
     let mut v = Vec::with_capacity(points.len() * (12 + FAN * 3) * 9);
     let mut vert = |x: f32, y: f32, z: f32, u: f32| v.extend([x, y, z, 1.0, 1.0, 1.0, 1.0, u, 0.5]);
@@ -2718,7 +2876,7 @@ pub fn body_mesh(path: &[(f32, f32)], r: f32) -> Vec<f32> {
         let (a, b) = (s[0], s[1]);
         let len = (b.0 - a.0).hypot(b.1 - a.1);
         let (ka, kb) = (bits(a), bits(b));
-        if len == 0.0 || !drawn.insert((ka.min(kb), ka.max(kb))) {
+        if len == 0.0 || !inside(a, b) || !drawn.insert((ka.min(kb), ka.max(kb))) {
             continue;
         }
         let (nx, ny) = (-(b.1 - a.1) / len * r, (b.0 - a.0) / len * r);
@@ -2750,19 +2908,23 @@ pub fn body_mesh(path: &[(f32, f32)], r: f32) -> Vec<f32> {
 mod tests {
     #[test]
     fn body_mesh_counts() {
+        const ALL: [f32; 4] = [-100.0, -100.0, 100.0, 100.0];
+        // off the screen: a point far away costs nothing, a segment across it stays
+        let far = super::body_mesh(&[(-900.0, 0.0), (900.0, 0.0)], 5.0, ALL);
+        assert_eq!(far.len(), 12 * 9);
         // 1 segment: 2 quads (12 verts) + 2 fans of 48 tris (288 verts), 9 floats each
         assert_eq!(
-            super::body_mesh(&[(0.0, 0.0), (10.0, 0.0)], 5.0).len(),
+            super::body_mesh(&[(0.0, 0.0), (10.0, 0.0)], 5.0, ALL).len(),
             (12 + 288) * 9
         );
         // back over itself: nothing new to draw
         let (a, b) = ((0.0, 0.0), (10.0, 0.0));
         assert_eq!(
-            super::body_mesh(&[a, b, b, a, b], 5.0),
-            super::body_mesh(&[a, b], 5.0)
+            super::body_mesh(&[a, b, b, a, b], 5.0, ALL),
+            super::body_mesh(&[a, b], 5.0, ALL)
         );
         // the fan's rim, vertex by vertex: centre + r·(cos, sin) of each step's two angles
-        let v = super::body_mesh(&[(3.0, 4.0)], 5.0);
+        let v = super::body_mesh(&[(3.0, 4.0)], 5.0, ALL);
         let ang = |j: usize| j as f32 * std::f32::consts::TAU / 48.0;
         for i in 0..48 {
             let rim = |j: usize| [3.0 + 5.0 * ang(j).cos(), 4.0 + 5.0 * ang(j).sin()];

@@ -1232,7 +1232,7 @@ impl Run {
             (self.radius, 0)
         };
         let r2 = lookup_r * lookup_r;
-        let hi = self.objs.partition_point(|o| o.start - self.preempt <= t);
+        let hi = self.objs.partition_point(|o| o.start <= t + self.preempt);
         let Some(i) = (0..hi).find(|&i| {
             let o = &self.objs[i];
             !o.spinner
@@ -1246,7 +1246,7 @@ impl Run {
         // gating
         if self.objs[i].slider.is_none() && i > 0 {
             let p = &self.objs[i - 1];
-            if p.stack > 0 && !p.judged && t >= p.start - self.preempt && t <= p.end + 240 {
+            if p.stack > 0 && !p.judged && t + self.preempt >= p.start && t <= p.end + 240 {
                 return;
             }
         }
@@ -1290,7 +1290,7 @@ impl Run {
 
     /// `btn`: currently pressed buttons (1 left, 2 right); `new_press`: a button went down this step.
     fn step_objects(&mut self, t: i32, cur: (f32, f32), btn: i32, new_press: bool, at_frame: bool) {
-        let hi = self.objs.partition_point(|o| o.start - self.preempt <= t);
+        let hi = self.objs.partition_point(|o| o.start <= t + self.preempt);
         if self.relax() {
             // Relax: stable calls the click handler every update for each object starting within 12 ms
             for i in 0..hi {
@@ -1379,7 +1379,7 @@ impl Run {
 
     /// Something in the manager/tracking pass would act at `t` (a head/circle miss, a score point, a slider end).
     fn due(&self, t: i32) -> bool {
-        let hi = self.objs.partition_point(|o| o.start - self.preempt <= t);
+        let hi = self.objs.partition_point(|o| o.start <= t + self.preempt);
         self.objs[..hi].iter().any(|o| {
             !o.spinner
                 && match &o.slider {
@@ -2018,6 +2018,15 @@ pub fn auto_inputs(bm: &Beatmap, mods: i32, start: i32) -> Vec<Input> {
     insert(&mut l, frame(first - 1500, (256.0, 500.0), 0));
     insert(&mut l, frame(first - 1000, (256.0, 192.0), 0));
     let step = to_song(1000.0 / 60.0) as f32;
+    // the times of a move's in-between frames. Stable never gets done with an object weeks away (Aspire): its float time stops moving, or
+    // the frames fill the memory. Here such a move has frames for its first hour.
+    let steps = |from: f32, to: f32| {
+        std::iter::successors(Some(from + step), move |&t| {
+            Some(t + step).filter(|&n| n > t)
+        })
+        .take_while(move |&t| t < to)
+        .take(216_000)
+    };
     let centre = (256.0f32, 192.0f32);
     let wait = to_song(100.0) as i32;
     let [_, w100, w50] = s.w;
@@ -2096,8 +2105,7 @@ pub fn auto_inputs(bm: &Beatmap, mods: i32, start: i32) -> Vec<Input> {
                     > s.radius as f64 * (1.5 + 100.0 / real)
                     || real >= 266.0)
             {
-                let mut t = from.t as f32 + step;
-                while t < o.start as f32 {
+                for t in steps(from.t as f32, o.start as f32) {
                     insert(
                         &mut l,
                         frame(
@@ -2106,7 +2114,6 @@ pub fn auto_inputs(bm: &Beatmap, mods: i32, start: i32) -> Vec<Input> {
                             from.keys,
                         ),
                     );
-                    t += step
                 }
                 alt = 0;
             } else {
@@ -2151,13 +2158,11 @@ pub fn auto_inputs(bm: &Beatmap, mods: i32, start: i32) -> Vec<Input> {
                     centre.1 + (a.sin() * 50.0) as f32,
                 )
             };
-            let mut t = o.start as f32 + step;
-            while t < o.end as f32 {
+            for t in steps(o.start as f32, o.end as f32) {
                 insert(
                     &mut l,
                     frame(t as i32, at((t - o.start as f32) as f64), btn),
                 );
-                t += step
             }
             let p = at((o.end - o.start) as f64);
             insert(&mut l, frame(o.end, p, btn));
@@ -2169,8 +2174,7 @@ pub fn auto_inputs(bm: &Beatmap, mods: i32, start: i32) -> Vec<Input> {
                     continue;
                 }
                 if (t1 - t0) as f32 > step * 2.0 {
-                    let mut t = t0 as f32 + step;
-                    while t < t1 as f32 {
+                    for t in steps(t0 as f32, t1 as f32) {
                         insert(
                             &mut l,
                             frame(
@@ -2179,7 +2183,6 @@ pub fn auto_inputs(bm: &Beatmap, mods: i32, start: i32) -> Vec<Input> {
                                 btn,
                             ),
                         );
-                        t += step
                     }
                 } else {
                     insert(&mut l, frame(t0, a, btn));
@@ -2297,8 +2300,16 @@ impl Session {
         let rate = if bm.target.is_some() { 0.0 } else { rate };
         let time_rate = score::rate(mods);
         let (t_end, t_start) = (
-            s.objs.iter().map(|o| o.end).max().unwrap_or(0) + 500,
-            s.objs.first().map_or(0, |o| o.start) - s.preempt - 1,
+            s.objs
+                .iter()
+                .map(|o| o.end)
+                .max()
+                .unwrap_or(0)
+                .wrapping_add(500),
+            s.objs
+                .first()
+                .map_or(0, |o| o.start)
+                .wrapping_sub(s.preempt + 1),
         );
         // (Auto marked objects that end before the play's start (0, or the replay start time) as hit above: they are never judged)
         let v2 = (mods & score::Mods::SCORE_V2 != 0).then(|| ScoreV2::new(&s.objs, mods));
@@ -2414,8 +2425,10 @@ impl Session {
             }
             let n = j.notes();
             (session.t_start, session.t_end) = (
-                n.first().map_or(0, |x| x.start) - j.preempt() - 1,
-                n.iter().map(|x| x.end).max().unwrap_or(0) + 500,
+                n.first()
+                    .map_or(0, |x| x.start)
+                    .wrapping_sub(j.preempt() + 1),
+                n.iter().map(|x| x.end).max().unwrap_or(0).wrapping_add(500),
             );
             session.t = session.t_start;
             // a later start: the song jumps there (stable seeks the audio), nothing runs before it (0 is the normal start, whose lead-in
@@ -2441,8 +2454,14 @@ impl Session {
             }
             let o = j.objects();
             (session.t_start, session.t_end) = (
-                o.first().map_or(0, |x| x.start) - j.preempt() - 1,
-                o.iter().map(|x| x.start).max().unwrap_or(0) + 500,
+                o.first()
+                    .map_or(0, |x| x.start)
+                    .wrapping_sub(j.preempt() + 1),
+                o.iter()
+                    .map(|x| x.start)
+                    .max()
+                    .unwrap_or(0)
+                    .wrapping_add(500),
             );
             session.t = session.t_start;
             let t = (opts.start > 0 && start > session.t_start).then_some(start);
@@ -2465,8 +2484,10 @@ impl Session {
             }
             let o = j.objects();
             (session.t_start, session.t_end) = (
-                o.first().map_or(0, |x| x.start) - j.preempt() - 1,
-                o.iter().map(|x| x.end).max().unwrap_or(0) + 500,
+                o.first()
+                    .map_or(0, |x| x.start)
+                    .wrapping_sub(j.preempt() + 1),
+                o.iter().map(|x| x.end).max().unwrap_or(0).wrapping_add(500),
             );
             session.t = session.t_start;
             let t = (opts.start > 0 && start > session.t_start).then_some(start);
@@ -2580,6 +2601,28 @@ impl Session {
         self.mania
             .as_ref()
             .map_or(self.t, |m| m.t.unwrap_or(self.t))
+    }
+    /// The song starts at `t`: no updates before it (an Aspire map's `first` object can lie weeks earlier, even so near the int limit that
+    /// `t_start` wrapped past it).
+    pub fn start_from(&mut self, t: i32, first: i32) {
+        if self.t_start >= t && self.t_start <= first {
+            return;
+        }
+        let wrapped = self.t_start > first;
+        self.t_start = t;
+        if wrapped || self.t < t {
+            (self.t, self.r.hp_t) = (t, t)
+        }
+        for own in [
+            self.mania.as_mut().map(|m| &mut m.t),
+            self.catch.as_mut().map(|c| &mut c.t),
+            self.taiko.as_mut().map(|k| &mut k.t),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            own.get_or_insert(t);
+        }
     }
     /// Target Practice: when a miss ended the play (stable then goes to the results).
     pub fn target_ended(&self) -> Option<i32> {
@@ -2711,7 +2754,7 @@ impl Session {
     pub fn circle_at(&self, t: i32, p: (f32, f32)) -> Option<(f32, f32)> {
         let r = &self.r;
         let r2 = r.radius * r.radius;
-        let hi = r.objs.partition_point(|o| o.start - r.preempt <= t);
+        let hi = r.objs.partition_point(|o| o.start <= t + r.preempt);
         // objects whose 50 window has passed can't match: start from the first still open (a live play asks every input poll)
         let lo = r.objs[..hi].partition_point(|o| o.start + r.w[2] < t);
         let (i, o) = r.objs[lo..hi]
@@ -3931,6 +3974,21 @@ mod tests {
         assert!(j.events.iter().all(|e| e.obj == 2), "{:?}", j.events);
         assert_eq!(j.events.last().map(|e| (e.n300, e.miss)), Some((1, 0)));
         assert_eq!(j.hp_at(3000), 200.0);
+    }
+
+    #[test]
+    fn a_first_object_near_the_int_limit_still_plays() {
+        for first in [-2147483648, -5000000] {
+            let bm = map(
+                &format!("100,100,{first},5,0,0:0:0:0:\n300,100,2500,1,0,0:0:0:0:"),
+                "",
+            );
+            let mut s = Session::new(&bm, 0, Opts::default());
+            s.start_from(-2800, first);
+            assert_eq!((s.t_start, s.now()), (-2800, -2800));
+            s.advance_to(-2000);
+            assert_eq!((first, s.events().len()), (first, 1));
+        }
     }
 
     #[test]

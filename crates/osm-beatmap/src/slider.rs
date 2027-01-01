@@ -1,7 +1,7 @@
 //! Slider timing: duration, velocity, position-at-time and tick/repeat schedule, ported from stable's Slider
 //! (end time, position, scoring points) and the
 //! Beatmap timing helpers (SV factor).
-use crate::{curve, Beatmap, Kind, TimingPoint};
+use crate::{curve, loader::trunc, Beatmap, Kind, TimingPoint};
 
 /// Beat length at `t` (ms), optionally scaled by the inherited-point SV factor (osu!/catch range; `beat_length_at_mode` for the others).
 pub fn beat_length_at(tps: &[TimingPoint], t: f64, with_sv: bool) -> f64 {
@@ -48,7 +48,8 @@ fn sv_factor(tp: &TimingPoint, mode: i32) -> f64 {
 #[derive(Debug, Clone)]
 pub struct SliderInfo {
     pub start: i32,
-    /// Sum of the ball's per-segment, per-pass durations (float lengths, double running time), truncated: stable's end time.
+    /// Sum of the ball's per-segment, per-pass durations (float lengths, double running time), truncated: stable's end time
+    /// (one past the int range is `i32::MIN`, as in .NET: Aspire maps' sliders that are over before they start).
     pub end_time: i32,
     /// pass count, at least 1
     pub slides: i32,
@@ -59,6 +60,8 @@ pub struct SliderInfo {
     pub tick_distance: f64,
     pub path: Vec<(f32, f32)>,
     cum: Vec<f64>,
+    /// when each of `movements` ends, for finding the one at a time (empty: not in time order, a duration past the int range)
+    ends: Vec<i32>,
     /// tick, repeat and end times in order (the last entry is the end, pulled 36 ms early like stable's lenient end)
     pub score_points: Vec<i32>,
     /// a slider as osu!(lazer) shapes and times it (the Lazer mod); None: stable's
@@ -130,8 +133,12 @@ impl SliderInfo {
         } else {
             scoring * tr
         };
-        let (path, length) =
+        let (mut path, length) =
             curve::slider_path_len(*curve_type, (o.x, o.y), points, *length, bm.format_version);
+        // nothing left of the curve (a negative length): a slider that ends where and when it starts
+        if path.is_empty() {
+            path.push((o.x as f32, o.y as f32))
+        }
 
         let mut cum = Vec::with_capacity(path.len());
         let mut acc = 0.0;
@@ -169,11 +176,16 @@ impl SliderInfo {
             tick_distance,
             path,
             cum,
+            ends: vec![],
             score_points: vec![],
             lazer: None,
         };
-        if let Some(last) = s.movements().last() {
-            s.end_time = last.3;
+        s.ends = s.movements().map(|m| m.3).collect();
+        if let Some(&last) = s.ends.last() {
+            s.end_time = last;
+            if !s.ends.is_sorted() || last < start {
+                s.ends = vec![]
+            }
             s.score_points =
                 scoring_points(plen, slides, tick_distance, velocity, start, s.end_time);
         }
@@ -255,6 +267,7 @@ impl SliderInfo {
             tick_distance,
             path,
             cum,
+            ends: vec![],
             score_points,
             lazer: Some(timing),
         })
@@ -275,6 +288,14 @@ impl SliderInfo {
             );
         }
         let plen = self.cum.last().copied().unwrap_or(0.0);
+        // over before it starts (an end past the int range): at its end
+        if self.end_time < self.start {
+            return self.at_distance(if self.slides % 2 == 1 {
+                plen as f32
+            } else {
+                0.0
+            });
+        }
         let t = t.clamp(self.start, self.end_time);
         if plen <= 0.0 || self.velocity <= 0.0 {
             return self.path[0];
@@ -304,6 +325,20 @@ impl SliderInfo {
             let k = 1.0 - (e - t) as f32 / (e - s) as f32;
             (p1.0 + (p2.0 - p1.0) * k, p1.1 + (p2.1 - p1.1) * k)
         };
+        if !self.ends.is_empty() {
+            if t < self.start {
+                return self.path[0];
+            }
+            let (k, s, e) = self.movement_at(t);
+            let n = self.cum.len();
+            let i = k % n;
+            let (p1, p2) = if (k / n) % 2 == 1 {
+                (self.path[n - i], self.path[n - 1 - i])
+            } else {
+                (self.path[i], self.path[i + 1])
+            };
+            return lerp(p1, p2, s, e);
+        }
         let mut last = None;
         for (p1, p2, s, e) in self.movements() {
             if s <= t && e >= t {
@@ -315,6 +350,16 @@ impl SliderInfo {
             Some((p1, p2, s, e)) if t > e => lerp(p1, p2, s, e),
             _ => self.path[0],
         }
+    }
+
+    /// The first of `movements` still running at `t` (the last one past them all): its index, start and end.
+    fn movement_at(&self, t: i32) -> (usize, i32, i32) {
+        let k = self
+            .ends
+            .partition_point(|&e| e < t)
+            .min(self.ends.len() - 1);
+        let from = if k == 0 { self.start } else { self.ends[k - 1] };
+        (k, from, self.ends[k])
     }
 
     /// The ball sprite's Movement transforms in order: (from, to, start, end) per path segment and pass,
@@ -333,7 +378,7 @@ impl SliderInfo {
                 } else {
                     (self.path[i], self.path[i + 1])
                 };
-                let m = (p1, p2, t0 as i32, (t0 + dur) as i32);
+                let m = (p1, p2, trunc(t0), trunc(t0 + dur));
                 t0 += dur;
                 m
             })
@@ -360,8 +405,7 @@ impl SliderInfo {
         if n == 0 || self.velocity <= 0.0 || t <= self.start {
             return (0, 0.0);
         }
-        let mut last = (0, 0.0);
-        for (m, (_, _, s, e)) in self.movements().enumerate() {
+        let at = |m: usize, s: i32, e: i32| {
             let (pass, k) = ((m / n) as i32, m % n);
             let i = if pass % 2 == 1 { n - 1 - k } else { k };
             let (lo, hi) = (
@@ -378,10 +422,18 @@ impl SliderInfo {
             } else {
                 lo + (hi - lo) * f
             };
+            (pass, d)
+        };
+        if !self.ends.is_empty() {
+            let (m, s, e) = self.movement_at(t);
+            return at(m, s, e);
+        }
+        let mut last = (0, 0.0);
+        for (m, (_, _, s, e)) in self.movements().enumerate() {
+            last = at(m, s, e);
             if s <= t && e >= t {
-                return (pass, d);
+                return last;
             }
-            last = (pass, d);
         }
         last
     }
@@ -409,7 +461,7 @@ impl SliderInfo {
 /// 36 ms early but never before the slider's midpoint.
 fn scoring_points(plen: f64, slides: i32, d: f64, vel: f64, start: i32, end_time: i32) -> Vec<i32> {
     let (mut out, mut dist, mut acc) = (vec![], 0.0f64, 0.0f64);
-    let time = |x: f64| (start as f64 + (x as f32) as f64 / vel * 1000.0) as i32;
+    let time = |x: f64| trunc(start as f64 + (x as f32) as f64 / vel * 1000.0);
     for _ in 0..slides {
         let mut remaining = plen;
         acc += plen;
@@ -433,7 +485,7 @@ fn scoring_points(plen: f64, slides: i32, d: f64, vel: f64, start: i32, end_time
         }
     }
     if let Some(l) = out.last_mut() {
-        *l = (*l - 36).max(start + (end_time - start) / 2);
+        *l = (l.wrapping_sub(36)).max(start.wrapping_add(end_time.wrapping_sub(start) / 2));
     }
     out
 }
@@ -466,6 +518,38 @@ mod tests {
         );
         for t in [250, 1250] {
             assert_eq!(s.at_distance(s.ball_distance(t).1), s.ball_at(t))
+        }
+    }
+
+    #[test]
+    fn a_duration_past_the_int_range_ends_in_the_past() {
+        let b = crate::parse("osu file format v14\n[Difficulty]\nSliderMultiplier:1\nSliderTickRate:1\n[TimingPoints]\n0,1E+9,4,1,0,100,1,0\n[HitObjects]\n0,0,500,2,0,L|100:0,1,300\n");
+        let s = SliderInfo::new(&b, 0).unwrap();
+        assert_eq!((s.end_time, s.position_at(600)), (i32::MIN, (300.0, 0.0)));
+    }
+
+    #[test]
+    fn a_negative_length_leaves_just_the_head() {
+        let b = crate::parse("osu file format v14\n[Difficulty]\nSliderMultiplier:1\nSliderTickRate:1\n[TimingPoints]\n0,1000,4,1,0,100,1,0\n[HitObjects]\n64,128,500,2,0,L|64:192,1,-350\n");
+        let s = SliderInfo::new(&b, 0).unwrap();
+        assert_eq!((s.end_time, s.ball_at(600)), (500, (64.0, 128.0)));
+    }
+
+    #[test]
+    fn finding_the_movement_matches_walking_them() {
+        let b = crate::parse("osu file format v14\n[Difficulty]\nSliderMultiplier:1.7\nSliderTickRate:1\n[TimingPoints]\n0,313,4,1,0,100,1,0\n[HitObjects]\n10,20,500,2,0,B|60:90|60:90|60:91|61:91|200:10|140:77,3,310\n");
+        let fast = SliderInfo::new(&b, 0).unwrap();
+        let walked = SliderInfo {
+            ends: vec![],
+            ..fast.clone()
+        };
+        assert!(!fast.ends.is_empty());
+        for t in 400..fast.end_time + 100 {
+            assert_eq!(
+                (fast.ball_at(t), fast.ball_distance(t)),
+                (walked.ball_at(t), walked.ball_distance(t)),
+                "at {t}"
+            )
         }
     }
 
