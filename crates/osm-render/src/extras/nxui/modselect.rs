@@ -91,6 +91,15 @@ impl ModSelect {
         })
     }
 
+    /// Closed and off the screen: nothing of it is drawn any more, or the bottom bar would stay lifted over the chat.
+    pub(super) fn nxui_gone(&self, now: f64) -> bool {
+        crate::extras::nxui::on() && self.nxui_slid_out(now)
+    }
+
+    pub(super) fn nxui_slid_out(&self, now: f64) -> bool {
+        self.closed.is_some_and(|(t, _)| now - t >= 500.0)
+    }
+
     /// Takes song select's bottom bar, with all that's on it, out of `cv` to draw over the panel, and notes how high its solid part is
     /// (0 on a screen without one).
     pub(super) fn nxui_take_bar(&mut self, cv: &mut Canvas) -> Vec<Cmd> {

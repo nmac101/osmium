@@ -1959,7 +1959,9 @@ impl ModSelect {
     }
 
     pub fn draw(&mut self, cv: &mut Canvas, now: f64, loc: &HashMap<String, String>, mods: i32) {
-        let Some(at) = self.open else { return };
+        let Some(at) = self.open.filter(|_| !self.nxui_gone(now)) else {
+            return;
+        };
         let (w, h) = (cv.w as f32, cv.h as f32);
         let r = h / 480.0;
         let vw = w / r;
@@ -2592,6 +2594,10 @@ mod tests {
             s.nxui_take_bar(&mut cv).is_empty() && s.nxui_bar == 0.0,
             "no bar on this screen"
         );
+        // once it has slid back down, the bar is left where it is (under the chat)
+        assert!(!s.nxui_slid_out(1e6));
+        s.close(1000.0, None);
+        assert!(!s.nxui_slid_out(1300.0) && s.nxui_slid_out(1600.0));
     }
 
     #[test]
