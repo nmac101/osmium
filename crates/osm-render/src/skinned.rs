@@ -1610,7 +1610,7 @@ impl Scene {
     /// The drawn part of a slider's path at `t`: snaking grows it over [start - preempt, start - preempt*2/3];
     /// snaking out (osmium's) shrinks it from the side the ball left over the last pass
     pub(crate) fn body_path<'a>(
-        &self,
+        &'a self,
         oi: usize,
         start: i32,
         sl: &'a osm_beatmap::slider::SliderInfo,
@@ -1620,10 +1620,19 @@ impl Scene {
         if sl.path.len() < 2 && sl.lazer.is_none() {
             return (&[][..]).into();
         }
+        let long = self.objs[oi].long_body.as_ref();
         if self.snaked_out(oi, t) {
             // cut exactly at the ball (frozen with it at a fail), as osu!(lazer) does
             let (pass, d) = sl.ball_distance(self.judged.fail.map_or(t, |f| t.min(f)));
             if pass == sl.slides - 1 {
+                if let Some(b) = long {
+                    return if pass % 2 == 0 {
+                        b.cut(d, b.len())
+                    } else {
+                        b.cut(0.0, d)
+                    }
+                    .into();
+                }
                 let len: f32 = sl
                     .path
                     .windows(2)
@@ -1644,7 +1653,9 @@ impl Scene {
             1.0
         };
         if k >= 1.0 {
-            sl.path.as_slice().into()
+            long.map_or(sl.path.as_slice(), |b| b.path()).into()
+        } else if let Some(b) = long {
+            b.cut(0.0, k.max(0.0) * sl.length as f32).into()
         } else {
             slider_body::snake(&sl.path, k.max(0.0) * sl.length as f32).into()
         }
@@ -1654,7 +1665,7 @@ impl Scene {
     /// not the head was hit (stable has no slider head accuracy). The Lazer mod: on, as lazer has it by default, and only once the
     /// head was hit (osu!(lazer) keeps a missed head's body whole).
     fn snaked_out(&self, oi: usize, t: i32) -> bool {
-        if self.objs[oi].keeps_body {
+        if self.objs[oi].long_body.as_ref().is_some_and(|b| b.stays()) {
             return false;
         }
         if self.mods & crate::modselect::LAZER != 0 {
@@ -2778,8 +2789,7 @@ impl Scene {
             // +0.1: over the objects, drawn below) tinted combo colour + max(25, 300-R-G-B) fading 0.3·alpha -> 0 over n; n = min(0.75 beat / rate, time to the end).
             // Spinners get none (stable's spinner has no first sprite and draws no lighting for it).
             let mut flashes = vec![];
-            for &(b, len) in self
-                .kiai_beats
+            for &(b, len) in crate::beats_on(&self.kiai_beats, self.kiai_longest, t)
                 .iter()
                 .filter(|&&(b, len)| t >= b && t < b + 2 * len.max(25))
             {

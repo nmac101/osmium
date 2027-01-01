@@ -1,6 +1,8 @@
 //! Slider path generation, ported from stable's Slider curve builder and its helpers.
 //! f32 values like XNA's, but stable runs on 32-bit .NET (x87): temporaries that are never stored keep full precision, which
 //! decides slider end times on borderline lengths (checked against real replays). Output is a polyline.
+
+use std::collections::HashMap;
 use std::ops::{Add, Div, Mul, Sub};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -55,20 +57,51 @@ fn catmull_rom(a: V, b: V, c: V, d: V, t: f32) -> V {
 
 /// Fixed sampling used by stable for format v9 (50*n points, endpoint excluded).
 fn bezier_fixed(p: &[V]) -> Vec<V> {
+    // eight steps at a time, each with the same arithmetic as alone
+    const W: usize = 8;
     let n = p.len();
     let steps = 50 * n;
-    (0..steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            let mut a = p.to_vec();
+    let mut out = vec![V::default(); steps];
+    let run = |from: usize, part: &mut [V]| {
+        let mut a = vec![([0.0f32; W], [0.0f32; W]); n];
+        for (c, part) in part.chunks_mut(W).enumerate() {
+            let t: [f32; W] = std::array::from_fn(|i| (from + c * W + i) as f32 / steps as f32);
+            for (a, p) in a.iter_mut().zip(p) {
+                *a = ([p.0; W], [p.1; W])
+            }
             for k in 0..n {
                 for l in 0..n - k - 1 {
-                    a[l] = a[l] + (a[l + 1] - a[l]) * t;
+                    let b = a[l + 1];
+                    let a = &mut a[l];
+                    for i in 0..W {
+                        a.0[i] += (b.0[i] - a.0[i]) * t[i];
+                        a.1[i] += (b.1[i] - a.1[i]) * t[i];
+                    }
                 }
             }
-            a[0]
+            for (i, o) in part.iter_mut().enumerate() {
+                *o = V(a[0].0[i], a[0].1[i])
+            }
+        }
+    };
+    // the work grows with the cube of the points (an Aspire curve takes seconds): a long one is shared out over the cores
+    let threads = if n < 256 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |c| c.get())
+    };
+    if threads == 1 {
+        run(0, &mut out)
+    } else {
+        let size = steps.div_ceil(threads);
+        std::thread::scope(|s| {
+            for (c, part) in out.chunks_mut(size).enumerate() {
+                let run = &run;
+                s.spawn(move || run(c * size, part));
+            }
         })
-        .collect()
+    }
+    out
 }
 
 /// Adaptive de Casteljau flattening, tolerance 0.25 (stable's class).
@@ -249,6 +282,42 @@ pub fn slider_path(
 /// `slider_path` plus the length the slider ends up with: `length`, or the curve's own length when the file says 0
 /// (stable adopts it as the slider's length before trimming).
 pub fn slider_path_len(
+    curve_type: char,
+    head: (i32, i32),
+    points: &[(i32, i32)],
+    length: f64,
+    version: i32,
+) -> (Vec<(f32, f32)>, f64) {
+    if points.len() < 100 {
+        return make_path(curve_type, head, points, length, version);
+    }
+    let lock = || KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (curve_type, head, points.to_vec(), length.to_bits(), version);
+    if let Some(p) = lock().get_or_insert_default().get(&key) {
+        return p.clone();
+    }
+    let path = make_path(curve_type, head, points, length, version);
+    let mut kept = lock();
+    let kept = kept.get_or_insert_default();
+    // at most 160 MB
+    if kept.values().map(|p| p.0.len()).sum::<usize>() + path.0.len() > 20_000_000 {
+        kept.clear()
+    }
+    kept.insert(key, path.clone());
+    path
+}
+
+type PathKey = (char, (i32, i32), Vec<(i32, i32)>, u64, i32);
+/// The paths of long sliders: a play's load asks for each about ten times (an Aspire map's together can have millions of points).
+static KEPT: std::sync::Mutex<Option<HashMap<PathKey, (Vec<(f32, f32)>, f64)>>> =
+    std::sync::Mutex::new(None);
+
+/// Loading is over: free the kept paths.
+pub fn forget_paths() {
+    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None
+}
+
+fn make_path(
     curve_type: char,
     head: (i32, i32),
     points: &[(i32, i32)],
@@ -455,6 +524,29 @@ mod tests {
     fn bezier_matches_requested_length() {
         let p = slider_path('B', (0, 0), &[(50, 100), (100, 0)], 120.0, 14);
         assert!((plen(&p) - 120.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fixed_bezier_is_the_plain_one_bit_for_bit() {
+        for n in [1usize, 2, 3, 7, 40, 260] {
+            let p: Vec<V> = (0..n)
+                .map(|i| V((i * 7919 % 611) as f32 - 50.0, (i * 104729 % 487) as f32))
+                .collect();
+            let plain = (0..50 * n).map(|i| {
+                let t = i as f32 / (50 * n) as f32;
+                let mut a = p.clone();
+                for k in 0..n {
+                    for l in 0..n - k - 1 {
+                        a[l] = a[l] + (a[l + 1] - a[l]) * t;
+                    }
+                }
+                (a[0].0.to_bits(), a[0].1.to_bits())
+            });
+            let fast = bezier_fixed(&p)
+                .into_iter()
+                .map(|v| (v.0.to_bits(), v.1.to_bits()));
+            assert!(fast.eq(plain), "{n}");
+        }
     }
 
     #[test]

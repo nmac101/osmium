@@ -944,7 +944,7 @@ pub struct ManiaScene {
     /// the notes' and barlines' scroll keyframes, for one scroll speed and set of sprite heights
     key_cache: std::sync::Mutex<Option<Arc<KeyCache>>>,
     /// the barlines' keyframes for one scroll speed
-    bar_cache: std::sync::Mutex<Option<(u64, Arc<Vec<Keys>>)>>,
+    bar_cache: std::sync::Mutex<Option<(u64, Arc<Vec<(Keys, bool)>>)>>,
     /// the Hidden / Fade In mask's state at a 60 Hz step at least 1 s behind the last drawn frame, to go on from
     hidden_cache: std::sync::Mutex<Option<HiddenResume>>,
     /// (note states, keyframes, song ms, first note): every note before it was finished or past its last keyframe then, so stays so
@@ -1095,8 +1095,8 @@ impl ManiaScene {
         self
     }
 
-    /// The barlines' scroll keyframes, cached.
-    fn bar_keys(&self) -> Arc<Vec<Keys>> {
+    /// The barlines' scroll keyframes (and whether they are `in_order`), cached.
+    fn bar_keys(&self) -> Arc<Vec<(Keys, bool)>> {
         let mut c = self.bar_cache.lock().unwrap();
         if let Some((s, k)) = c.as_ref().filter(|c| c.0 == self.relative_speed.to_bits()) {
             let _ = s;
@@ -1105,7 +1105,11 @@ impl ManiaScene {
         let k = Arc::new(
             self.barlines
                 .iter()
-                .map(|&b| self.keys(b, self.cfg.barline_height as f64, 0.0, 0.0))
+                .map(|&b| {
+                    let k = self.keys(b, self.cfg.barline_height as f64, 0.0, 0.0);
+                    let o = in_order(&k);
+                    (k, o)
+                })
                 .collect::<Vec<_>>(),
         );
         *c = Some((self.relative_speed.to_bits(), k.clone()));
@@ -1132,7 +1136,8 @@ impl ManiaScene {
                     self.offset_index(n.start as f64),
                 );
                 let head_back = self.keys_back(s, i, hh as f64, 0.0);
-                NoteKeys {
+                let mut nk = NoteKeys {
+                    in_order: false,
                     head: self.keys(s, hh as f64, 0.0, 0.0),
                     head_back,
                     body: if n.is_long() {
@@ -1145,7 +1150,9 @@ impl ManiaScene {
                     } else {
                         vec![]
                     },
-                }
+                };
+                nk.in_order = [&nk.head, &nk.body, &nk.tail].iter().all(|k| in_order(k));
+                nk
             })
             .collect();
         let k = Arc::new(KeyCache {
@@ -1283,6 +1290,8 @@ type Keys = Vec<(i32, i32, f32, f32)>;
 
 /// A note's keyframes: the head's (and its way in alone: its way out is dropped while it is held), the hold body's and the tail's.
 struct NoteKeys {
+    /// `key_y_in_order` works for these (but `head_back`)
+    in_order: bool,
     head: Keys,
     head_back: Keys,
     body: Keys,
@@ -1302,7 +1311,43 @@ fn key_y(k: &[(i32, i32, f32, f32)], t: i32) -> Option<f32> {
     if t < first || t > last {
         return None;
     }
-    if let Some(&(a, b, y0, y1)) = k.iter().find(|k| k.0 <= t && t <= k.1) {
+    let running = k.iter().find(|k| k.0 <= t && t <= k.1);
+    y_of(running, || k.iter().rev().find(|k| k.1 < t), t)
+}
+
+/// `key_y` for `in_order` keyframes: an Aspire note can have tens of thousands.
+fn key_y_in_order(k: &[(i32, i32, f32, f32)], t: i32) -> Option<f32> {
+    if t < k.first()?.0 || t > k.last()?.1 {
+        return None;
+    }
+    let i = k.partition_point(|k| k.1 < t);
+    y_of(
+        k.get(i).filter(|k| k.0 <= t),
+        || k.get(i.checked_sub(1)?),
+        t,
+    )
+}
+
+/// The starts and the ends both only go up.
+fn in_order(k: &Keys) -> bool {
+    k.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1)
+}
+
+fn key_y_as(in_order: bool, k: &Keys, t: i32) -> Option<f32> {
+    if in_order {
+        key_y_in_order(k, t)
+    } else {
+        key_y(k, t)
+    }
+}
+
+/// The y at `t` in the keyframe running then, else the end of the one before.
+fn y_of<'a>(
+    running: Option<&(i32, i32, f32, f32)>,
+    before: impl FnOnce() -> Option<&'a (i32, i32, f32, f32)>,
+    t: i32,
+) -> Option<f32> {
+    if let Some(&(a, b, y0, y1)) = running {
         return Some(if y0 == y1 || t == a {
             y0
         } else if a == b {
@@ -1317,7 +1362,7 @@ fn key_y(k: &[(i32, i32, f32, f32)], t: i32) -> Option<f32> {
             ) as f32
         });
     }
-    k.iter().rev().find(|k| k.1 < t).map(|k| k.3)
+    before().map(|k| k.3)
 }
 
 /// Converts stage px to screen px, mirroring vertically when the stage is upside down.
@@ -1360,11 +1405,11 @@ fn tint(c: Rgba) -> [f32; 3] {
     [c.0, c.1, c.2].map(|v| v as f32 / 255.0)
 }
 
-/// The part of a repeating body from `top` to `bottom` worth drawing: its top and bottom, and the texture row (`row` at `top`) it starts at.
-fn body_rows(top: f64, bottom: f64, row: f64, tex_h: f64) -> (f32, f32, f32) {
-    let y = top.max(-2000.0);
+/// The part of a repeating body from `top` to `bottom` within `room` px of the screen: its top and bottom, and the texture row (`row` at `top`) it starts at.
+fn body_rows(top: f64, bottom: f64, row: f64, tex_h: f64, room: f64) -> (f32, f32, f32) {
+    let y = top.max(-room);
     let row = (row + (y - top) * 1.6).rem_euclid(tex_h);
-    (y as f32, bottom.min(2500.0) as f32, row as f32)
+    (y as f32, bottom.min(480.0 + room) as f32, row as f32)
 }
 
 /// Push a textured quad covering virtual rect (x0, y0)-(x1, y1); `flip` mirrors the texture vertically, `uv_v` = the texture rows shown.
@@ -1712,8 +1757,8 @@ impl crate::Scene {
             let clip = v.clip(st.left, 0.0, st.left + st.width, 480.0);
             cv.cmds.push(Cmd::Clip(Some(clip)));
             if !m.no_barlines {
-                for k in m.bar_keys().iter() {
-                    let Some(y) = key_y(k, t).filter(|y| (-2.0..=482.0).contains(y)) else {
+                for (k, o) in m.bar_keys().iter() {
+                    let Some(y) = key_y_as(*o, k, t).filter(|y| (-2.0..=482.0).contains(y)) else {
                         continue;
                     };
                     let hh = cfg.barline_height * 0.625;
@@ -2085,6 +2130,7 @@ impl crate::Scene {
             // head: held, its way out is replaced by a stop at the hit position (shown until end + the 50 window); let go, it scrolls
             // out from the hit position from then
             let nk = &kc.notes[i];
+            let y_at = |k: &Keys| key_y_as(nk.in_order, k, t);
             let head_y = if n.kind != NoteKind::Normal && vis.freeze.is_some() {
                 let mut k = nk.head_back.clone();
                 match vis.unfreeze {
@@ -2100,7 +2146,7 @@ impl crate::Scene {
                 k.sort_by_key(|k| (k.0, k.1));
                 key_y(&k, t)
             } else {
-                key_y(&nk.head, t)
+                y_at(&nk.head)
             };
             let head_y = head_y.map(|y| y as f64);
             let cx = cl + cw / 2.0;
@@ -2179,7 +2225,7 @@ impl crate::Scene {
                 let Some(body) = m.sprites.body[n.column].first() else {
                     continue;
                 };
-                let Some(bottom) = key_y(&nk.body, t).map(|y| y as f64) else {
+                let Some(bottom) = y_at(&nk.body).map(|y| y as f64) else {
                     continue;
                 };
                 let top = bottom - len;
@@ -2226,9 +2272,11 @@ impl crate::Scene {
                             _ => 0.0,
                         }
                         .trunc();
-                        // only what can reach the screen (an Aspire map's body can be millions of px long, past f32 steps); the margin
-                        // leaves room for the fail animation's turn
-                        let (y, y1, row) = body_rows(top, bottom, top_row as f64, tex_h as f64);
+                        // only what can reach the screen (an Aspire map's body can be millions of px long, past f32 steps); failing
+                        // needs room for its turn
+                        let room = if fail > 0.0 { 2000.0 } else { 2.0 };
+                        let (y, y1, row) =
+                            body_rows(top, bottom, top_row as f64, tex_h as f64, room);
                         let (mut y, mut row) = (y, row);
                         while y < y1 - 1e-3 {
                             let r0 = row.rem_euclid(tex_h);
@@ -2255,7 +2303,7 @@ impl crate::Scene {
                 let Some((tail, tail_h)) = frames_of(&m.sprites.tail[n.column]) else {
                     continue;
                 };
-                let Some(ty) = key_y(&nk.tail, t).map(|y| y as f64) else {
+                let Some(ty) = y_at(&nk.tail).map(|y| y as f64) else {
                     continue;
                 };
                 if ty - (tail_h as f64) > 482.0 || ty < 0.0 {
@@ -2981,10 +3029,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyframes_in_order_are_found_as_one_by_one() {
+        // a gap (3..10), a shared end, an empty keyframe and one ending where the next starts
+        let k = [
+            (0, 2, 0.0, 5.0),
+            (2, 3, 6.0, 7.0),
+            (10, 10, 8.0, 9.0),
+            (10, 14, 9.0, 1.0),
+            (12, 14, 2.0, 3.0),
+            (14, 20, 4.0, 4.0),
+        ];
+        for t in -1..22 {
+            assert_eq!(key_y_in_order(&k, t), key_y(&k, t), "{t}");
+        }
+        assert_eq!(key_y_in_order(&[], 0), None);
+    }
+
+    #[test]
     fn a_huge_body_draws_only_near_the_screen() {
-        assert_eq!(body_rows(100.0, 300.0, 5.0, 32.0), (100.0, 300.0, 5.0));
+        assert_eq!(body_rows(100.0, 300.0, 5.0, 32.0, 2.0), (100.0, 300.0, 5.0));
         // 1e9 px above the screen: starts at -2000, in step with the texture
-        let (y, y1, row) = body_rows(-1e9, 300.0, 0.0, 32.0);
+        let (y, y1, row) = body_rows(-1e9, 300.0, 0.0, 32.0, 2000.0);
         assert_eq!((y, y1), (-2000.0, 300.0));
         assert!((row as f64 - ((1e9 - 2000.0) * 1.6f64).rem_euclid(32.0)).abs() < 1e-3);
     }

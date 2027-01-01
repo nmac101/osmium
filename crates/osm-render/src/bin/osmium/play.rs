@@ -3322,6 +3322,7 @@ pub(crate) fn game(
             }
             // stable's load completion: the storyboard takes over the background here, before the start jitter
             load_done.store(true, Relaxed);
+            osm_beatmap::curve::forget_paths();
             load_time.store(now.to_bits(), Relaxed);
         }
         if !started && loaded_at.is_some_and(|at| now >= at) {

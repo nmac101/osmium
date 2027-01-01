@@ -1355,11 +1355,11 @@ struct Star {
 }
 
 pub fn kiai(bm: &Beatmap, song_ms: f64) -> bool {
+    // (loaded in time order; an Aspire map can have tens of thousands)
     bm.timing_points
-        .iter()
-        .rev()
-        .find(|p| p.time <= song_ms)
-        .is_some_and(|p| p.effects & 1 != 0)
+        .partition_point(|p| p.time <= song_ms)
+        .checked_sub(1)
+        .is_some_and(|i| bm.timing_points[i].effects & 1 != 0)
 }
 
 /// stable's active points at audio time `time` (looked up 5 ms ahead): the timing point's index among all points (the first point

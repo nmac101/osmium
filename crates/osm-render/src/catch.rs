@@ -933,8 +933,7 @@ impl crate::Scene {
         // 0 -> 0.5 over 50 ms then -> 0 at 2n, and an additive copy of its fruit sprite (falling with it, over it) tinted colour + max(25,
         // 300-R-G-B), fading 0.3·alpha -> 0 over n; n = min(0.75 beat / rate, time to the object)
         let mut flashes: Vec<(usize, i32, i32)> = vec![];
-        for &(b, len) in self
-            .kiai_beats
+        for &(b, len) in crate::beats_on(&self.kiai_beats, self.kiai_longest, t)
             .iter()
             .filter(|&&(b, len)| t >= b && t < b + 2 * len.max(25))
         {

@@ -143,8 +143,8 @@ struct Obj {
     combo_no: i32,
     new_combo: bool,
     slider: Option<SliderInfo>,
-    /// a slider of too many different points to draw anew each frame: it doesn't snake out (snaking in only adds to what is drawn)
-    keeps_body: bool,
+    /// a long slider path as drawn
+    long_body: Option<slider_body::LongBody>,
     spinner: bool,
     /// rotations required to clear
     req: i32,
@@ -181,6 +181,8 @@ pub struct Scene {
     kiai: Vec<(i32, i32)>,
     /// beat events inside kiai: (time, flash length `beatLength * 0.75 * 100 / rate`),
     kiai_beats: Vec<(i32, i32)>,
+    /// the longest of them
+    kiai_longest: i32,
     /// "SnakingSliders" option: bodies grow from the head over the first third of the preempt
     pub snaking: bool,
     /// osmium's "Snaking out sliders" option (cfg SnakingOutSliders, off with LEGACY=1): on the last pass the body shrinks behind the ball
@@ -378,6 +380,15 @@ fn kiai_timeline(bm: &Beatmap, mods: i32, last: i32) -> (Vec<(i32, i32)>, Vec<(i
         }
     }
     (kiai, beats)
+}
+
+/// The kiai beats (start, length; in time order) that can still flash at `t`, for 2 x their length or 50 ms: an Aspire map has one every ms.
+/// `longest`: the longest beat.
+fn beats_on(beats: &[(i32, i32)], longest: i32, t: i32) -> &[(i32, i32)] {
+    let span = longest.max(25).saturating_mul(2);
+    let to = beats.partition_point(|b| b.0 <= t);
+    let from = beats[..to].partition_point(|b| b.0 <= t.saturating_sub(span));
+    &beats[from..to]
 }
 
 /// Per object: (time, code) of its circle / slider-final / spinner result, and (time, hit) of a slider head's judgement.
@@ -601,15 +612,9 @@ impl Scene {
                     combo_ix_plain: ci_plain,
                     combo_no: n,
                     new_combo: new_combo || i == 0,
-                    keeps_body: slider.as_ref().is_some_and(|s| {
-                        const MOST: usize = 1500;
-                        s.path.len() > MOST && {
-                            let bits = |p: &(f32, f32)| (p.0.to_bits(), p.1.to_bits());
-                            let places: std::collections::HashSet<_> =
-                                s.path.iter().map(bits).collect();
-                            places.len() > MOST
-                        }
-                    }),
+                    long_body: slider
+                        .as_ref()
+                        .and_then(|s| slider_body::LongBody::new(&s.path)),
                     slider,
                     spinner: matches!(h.kind, Kind::Spinner { .. }),
                     req: if matches!(h.kind, Kind::Spinner { .. }) {
@@ -669,6 +674,7 @@ impl Scene {
             stack_offset: 0.0,
             windows: (df.hit300, df.hit100, df.hit50),
             kiai,
+            kiai_longest: kiai_beats.iter().map(|b| b.1).max().unwrap_or(0),
             kiai_beats,
             snaking: true,
             snaking_out: false,
@@ -1477,6 +1483,17 @@ mod tests {
     }
 
     #[test]
+    fn beats_on_finds_every_flashing_beat() {
+        let beats: Vec<(i32, i32)> = (0..300).map(|i| (i * 7, i % 40)).collect();
+        for t in -5..2200 {
+            let on = |b: &&(i32, i32)| t >= b.0 && t < b.0 + 2 * b.1.max(25);
+            let all: Vec<_> = beats.iter().filter(on).collect();
+            let fast: Vec<_> = beats_on(&beats, 39, t).iter().filter(on).collect();
+            assert_eq!(all, fast, "{t}");
+        }
+    }
+
+    #[test]
     fn snaking_out_cuts_at_the_ball() {
         let mut s = Scene::new(&bm(), 0);
         let i = s.objs.iter().position(|o| o.slider.is_some()).unwrap();
@@ -1488,9 +1505,6 @@ mod tests {
             "off: the whole body"
         );
         s.snaking_out = true;
-        s.objs[i].keeps_body = true;
-        assert_eq!(s.body_path(i, sl.start, &sl, mid).len(), sl.path.len());
-        s.objs[i].keeps_body = false;
         assert_eq!(s.body_path(i, sl.start, &sl, mid)[0], sl.ball_at(mid));
         // a missed head still snakes out (stable's ball moves anyway), except under the Lazer mod
         s.head_hit[i] = Some((sl.start, false));

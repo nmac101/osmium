@@ -409,12 +409,15 @@ impl TaikoScene {
     fn beats_between(&self, a: f64, b: f64) -> f64 {
         let mut n = 0.0;
         let mut x = a;
+        // the last point at or before `x` (walked on with it: an Aspire map can have tens of thousands)
+        let mut i = self
+            .beats
+            .partition_point(|p| p.0 as f64 <= x)
+            .saturating_sub(1);
         while x < b {
-            let i = self
-                .beats
-                .iter()
-                .rposition(|p| p.0 as f64 <= x)
-                .unwrap_or(0);
+            while self.beats.get(i + 1).is_some_and(|p| p.0 as f64 <= x) {
+                i += 1
+            }
             let bl = self.beats.get(i).map_or(500.0, |p| p.1).max(1.0);
             let next = self
                 .beats
@@ -537,12 +540,28 @@ impl crate::Scene {
         // (the hit position: under the lane, depth 0) in its colour, and an additive copy of its first sprite (drawn after the objects)
         let pre = |i: usize| (1000.0 / ts.speed[i] * 1000.0) as i32;
         let mut copies: Vec<(usize, i32, i32)> = vec![];
-        for &(b, len) in self
-            .kiai_beats
+        let beats: Vec<(i32, i32)> = crate::beats_on(&self.kiai_beats, self.kiai_longest, t)
             .iter()
             .filter(|&&(b, len)| t >= b && t < b + 2 * len.max(25))
-        {
-            for (i, o) in ts.objs.iter().enumerate() {
+            .copied()
+            .collect();
+        // the objects that may show in one of them: an Aspire map can have a beat every ms and thousands of objects
+        let since = beats.iter().map(|b| b.0).min().unwrap_or(t);
+        let near: Vec<usize> = (0..if beats.is_empty() { 0 } else { ts.objs.len() })
+            .filter(|&i| {
+                let o = &ts.objs[i];
+                let end = play.ends.get(i).copied().unwrap_or(o.end);
+                let early = match o.kind {
+                    TaikoKind::Circle => pre(i),
+                    TaikoKind::Roll => ts.preempt,
+                    TaikoKind::Swell => 400,
+                };
+                t >= o.start - early && since <= end + 240
+            })
+            .collect();
+        for &(b, len) in &beats {
+            for &i in &near {
+                let o = &ts.objs[i];
                 let end = play.ends.get(i).copied().unwrap_or(o.end);
                 let visible = match o.kind {
                     TaikoKind::Circle => b >= o.start - pre(i) && b <= end + 240,
@@ -711,6 +730,13 @@ impl crate::Scene {
             let v = ts.speed[i] * ts.factor(vw);
             if tf > (o.end + (300.0 / v * 1000.0) as i32) as f64 + 500.0
                 && o.kind != TaikoKind::Swell
+            {
+                continue;
+            }
+            // (a drumroll faded out: an Aspire one can take minutes more to leave the lane)
+            if o.kind == TaikoKind::Roll
+                && tf > o.end as f64
+                && t >= o.end + (ts.preempt as f32 * 2.0 / 3.0) as i32
             {
                 continue;
             }

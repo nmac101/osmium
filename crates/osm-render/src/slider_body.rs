@@ -109,6 +109,100 @@ pub fn snake(path: &[(f32, f32)], len: f32) -> Vec<(f32, f32)> {
     out
 }
 
+/// A long path as its body is drawn: without the points that lie within 0.02 px of a straight line (or of the last point kept), each with
+/// its distance along the full path, so snaking keeps its pace. Aspire's curves have up to hundreds of thousands of points.
+pub struct LongBody {
+    path: Vec<(f32, f32)>,
+    at: Vec<f32>,
+}
+
+impl LongBody {
+    /// Paths shorter than this are drawn as they are.
+    const POINTS: usize = 512;
+
+    pub fn new(full: &[(f32, f32)]) -> Option<Self> {
+        const OFF: f32 = 0.02;
+        if full.len() < Self::POINTS {
+            return None;
+        }
+        let (mut path, mut at) = (vec![full[0]], vec![0.0]);
+        // the points left out since the last one kept
+        let mut out: Vec<(f32, f32)> = vec![];
+        let (mut prev, mut dist) = (full[0], 0.0f64);
+        for (i, &p) in full.iter().enumerate().skip(1) {
+            let a = *path.last().unwrap();
+            let on_line = |q: &(f32, f32)| {
+                let (dx, dy) = (p.0 - a.0, p.1 - a.1);
+                let l2 = dx * dx + dy * dy;
+                let k = if l2 > 0.0 {
+                    (((q.0 - a.0) * dx + (q.1 - a.1) * dy) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let (ex, ey) = (q.0 - a.0 - k * dx, q.1 - a.1 - k * dy);
+                ex * ex + ey * ey <= OFF * OFF
+            };
+            // (at most 256 left out in a row: each new point checks them all)
+            if out.len() >= 256 || !out.iter().all(on_line) {
+                path.push(prev);
+                at.push(dist as f32);
+                out.clear();
+            }
+            dist += ((p.0 - prev.0) as f64).hypot((p.1 - prev.1) as f64);
+            prev = p;
+            out.push(p);
+            if i == full.len() - 1 {
+                path.push(p);
+                at.push(dist as f32);
+            }
+        }
+        Some(LongBody { path, at })
+    }
+
+    pub fn path(&self) -> &[(f32, f32)] {
+        &self.path
+    }
+
+    /// Too many points to draw anew each frame: it doesn't snake out (snaking in only adds to what is drawn).
+    // shortcut: a limit by feel (about 5 ms a frame on a fast PC), raise it if bodies ever get cheaper to draw
+    pub fn stays(&self) -> bool {
+        self.path.len() > 10_000
+    }
+
+    /// The full path's length.
+    pub fn len(&self) -> f32 {
+        *self.at.last().unwrap()
+    }
+
+    /// The part between the distances `from` and `to`, cut exactly there.
+    pub fn cut(&self, from: f32, to: f32) -> Vec<(f32, f32)> {
+        let to = to.clamp(0.0, self.len());
+        let from = from.clamp(0.0, to);
+        let point = |d: f32| {
+            let i = self
+                .at
+                .partition_point(|&a| a < d)
+                .clamp(1, self.at.len() - 1);
+            let (a, b) = (self.path[i - 1], self.path[i]);
+            let l = self.at[i] - self.at[i - 1];
+            let k = if l > 0.0 {
+                (d - self.at[i - 1]) / l
+            } else {
+                0.0
+            };
+            (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
+        };
+        let (i, j) = (
+            self.at.partition_point(|&a| a <= from),
+            self.at.partition_point(|&a| a < to),
+        );
+        let mut out = vec![point(from)];
+        out.extend_from_slice(&self.path[i.min(j)..j]);
+        out.push(point(to));
+        out
+    }
+}
+
 /// Snaking out: the path from `from` along its length to `to`.
 pub fn sub_path(path: &[(f32, f32)], from: f32, to: f32) -> Vec<(f32, f32)> {
     let mut rev = snake(path, to);
@@ -125,6 +219,39 @@ pub fn sub_path(path: &[(f32, f32)], from: f32, to: f32) -> Vec<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_body_keeps_its_shape_and_pace() {
+        // a spiral of 20,000 points, then straight back along a line
+        let mut full: Vec<_> = (0..20000)
+            .map(|i| {
+                let a = i as f32 * 0.002;
+                (a.cos() * (20.0 + a * 3.0), a.sin() * (20.0 + a * 3.0))
+            })
+            .collect();
+        full.extend((0..500).map(|i| (300.0 - i as f32, 0.0)));
+        let b = LongBody::new(&full).unwrap();
+        assert!(b.path.len() < 1500, "{}", b.path.len());
+        let near = |p: (f32, f32), path: &[(f32, f32)]| {
+            path.windows(2)
+                .map(|w| {
+                    let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
+                    let l2 = (dx * dx + dy * dy).max(1e-12);
+                    let k = (((p.0 - w[0].0) * dx + (p.1 - w[0].1) * dy) / l2).clamp(0.0, 1.0);
+                    (p.0 - w[0].0 - k * dx).hypot(p.1 - w[0].1 - k * dy)
+                })
+                .fold(f32::MAX, f32::min)
+        };
+        assert!(full.iter().step_by(7).all(|&p| near(p, &b.path) < 0.025));
+        // cut where the full path is cut
+        for d in [0.0, 10.0, 1234.5, 2500.0] {
+            let (a, c) = (snake(&full, d), b.cut(0.0, d));
+            let (a, c) = (a[a.len() - 1], c[c.len() - 1]);
+            assert!((a.0 - c.0).hypot(a.1 - c.1) < 0.1, "{d}: {a:?} {c:?}");
+        }
+        assert_eq!(b.cut(0.0, 1e9), b.path);
+        assert!(LongBody::new(&full[..100]).is_none());
+    }
 
     #[test]
     fn sub_path_cuts_both_ends() {

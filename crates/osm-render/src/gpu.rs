@@ -2832,27 +2832,6 @@ fn body_key(path: &[(f32, f32)], r: f32, grad: &[Rgba; TEX_W], size: (usize, usi
 /// Only what reaches into `bounds` (x0, y0, x1, y1): most of an Aspire slider can lie off the screen.
 pub fn body_mesh(path: &[(f32, f32)], r: f32, bounds: [f32; 4]) -> Vec<f32> {
     const FAN: usize = 48; // 24 steps per half turn (π/24), as stable
-                           // a long path's points less than 0.1 px on from the last one kept don't show (stable joins a curve's pieces up to 6 units long)
-    let thin: Vec<_>;
-    let path = if path.len() < Growing::POINTS {
-        path
-    } else {
-        let mut last = (f32::NAN, f32::NAN);
-        thin = path
-            .iter()
-            .enumerate()
-            .filter(|&(i, p)| {
-                let near = (p.0 - last.0).hypot(p.1 - last.1) < 0.1;
-                let keep = !near || i == path.len() - 1;
-                if keep {
-                    last = *p
-                }
-                keep
-            })
-            .map(|(_, p)| *p)
-            .collect();
-        &thin
-    };
     let uc = 1.0 - 1.0 / TEX_W as f32;
     // every point's fan turns through the same angles
     let fan: [(f32, f32); FAN + 1] = std::array::from_fn(|j| {
@@ -2870,7 +2849,7 @@ pub fn body_mesh(path: &[(f32, f32)], r: f32, bounds: [f32; 4]) -> Vec<f32> {
         .filter(|&&p| inside(p, p) && seen.insert(bits(p)))
         .collect();
     let mut drawn = HashSet::with_capacity(path.len());
-    let mut v = Vec::with_capacity(points.len() * (12 + FAN * 3) * 9);
+    let mut v = Vec::with_capacity(points.len().min(Growing::POINTS * 4) * (12 + FAN * 3) * 9);
     let mut vert = |x: f32, y: f32, z: f32, u: f32| v.extend([x, y, z, 1.0, 1.0, 1.0, 1.0, u, 0.5]);
     for s in path.windows(2) {
         let (a, b) = (s[0], s[1]);
@@ -2894,6 +2873,43 @@ pub fn body_mesh(path: &[(f32, f32)], r: f32, bounds: [f32; 4]) -> Vec<f32> {
             }
         }
     }
+    // a long body's joints fill just the outer side of their turn, as stable's do; its ends are round
+    let points = if path.len() < Growing::POINTS {
+        points
+    } else {
+        let mut clean: Vec<(f32, f32)> = Vec::with_capacity(path.len());
+        for &p in path {
+            if clean.last() != Some(&p) {
+                clean.push(p)
+            }
+        }
+        let mut turned = HashSet::with_capacity(clean.len());
+        for s in clean.windows(3) {
+            let (a, p, b) = (s[0], s[1], s[2]);
+            let (ka, kb) = (bits(a), bits(b));
+            if !inside(p, p) || !turned.insert((bits(p), ka.min(kb), ka.max(kb))) {
+                continue;
+            }
+            use std::f32::consts::{FRAC_PI_2, PI, TAU};
+            let from = (p.1 - a.1).atan2(p.0 - a.0);
+            let turn = ((b.1 - p.1).atan2(b.0 - p.0) - from + PI).rem_euclid(TAU) - PI;
+            let n = (turn.abs() / (TAU / FAN as f32)).ceil();
+            let rim = |j: f32| {
+                let a = from - FRAC_PI_2 * turn.signum() + turn * j / n;
+                (p.0 + r * a.cos(), p.1 + r * a.sin())
+            };
+            for j in 0..n as usize {
+                let (c, d) = (rim(j as f32), rim(j as f32 + 1.0));
+                vert(p.0, p.1, 1.0, uc);
+                vert(c.0, c.1, 0.0, 0.0);
+                vert(d.0, d.1, 0.0, 0.0);
+            }
+        }
+        [&path[0], &path[path.len() - 1]]
+            .into_iter()
+            .filter(|&&p| inside(p, p))
+            .collect()
+    };
     for &(x, y) in points {
         for w in fan.windows(2) {
             vert(x, y, 1.0, uc);
@@ -2917,6 +2933,27 @@ mod tests {
             super::body_mesh(&[(0.0, 0.0), (10.0, 0.0)], 5.0, ALL).len(),
             (12 + 288) * 9
         );
+        // a long straight one: the segments and two round ends, nothing at the joints
+        let long: Vec<_> = (0..600).map(|i| (i as f32 * 0.1, 0.0)).collect();
+        assert_eq!(
+            super::body_mesh(&long, 5.0, ALL).len(),
+            (599 * 12 + 288) * 9
+        );
+        // a right angle in it: a quarter of a fan, all on the outer side
+        let bent: Vec<_> = (0..600)
+            .map(|i| {
+                if i < 300 {
+                    (i as f32, 0.0)
+                } else {
+                    (299.0, i as f32 - 299.0)
+                }
+            })
+            .collect();
+        let v = super::body_mesh(&bent, 5.0, [-1e3, -1e3, 1e3, 1e3]);
+        assert_eq!(v.len(), (599 * 12 + 12 * 3 + 288) * 9);
+        assert!(v[599 * 12 * 9..][..12 * 27]
+            .chunks(9)
+            .all(|p| p[0] > 298.99 && p[1] < 0.01));
         // back over itself: nothing new to draw
         let (a, b) = ((0.0, 0.0), (10.0, 0.0));
         assert_eq!(

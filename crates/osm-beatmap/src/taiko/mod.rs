@@ -177,11 +177,11 @@ pub fn objects(bm: &Beatmap, mods: i32, v2: bool) -> Vec<TaikoObject> {
                 let spatial = length * SV_FACTOR;
                 let total = spatial * segments as f64;
                 let num = sc.scoring_distance * tr;
-                let end = h.time
-                    + (total / num * beat_length_at_mode(tps, h.time as f64, true, sc.mode)) as i32;
+                let bl = beat_length_at_mode(tps, h.time as f64, true, sc.mode);
+                let end = h.time.wrapping_add(crate::loader::trunc(total / num * bl));
                 let velocity = sc.velocity(bm, h.time);
                 let bl = beat_length_at_mode(tps, h.time as f64, bm.format_version < 8, sc.mode);
-                let step = (bl / tr).min((end - h.time) as f64 / segments as f64);
+                let step = (bl / tr).min(end.wrapping_sub(h.time) as f64 / segments as f64);
                 if step > 0.0 && !native && total / velocity * 1000.0 < 2.0 * bl {
                     // a short slider in a converted map: a note on every tick, the edge sounds in turn
                     let mut t = h.time as f64;
@@ -218,7 +218,7 @@ pub fn objects(bm: &Beatmap, mods: i32, v2: bool) -> Vec<TaikoObject> {
             }
             Kind::Spinner { end_time } => {
                 let mut req =
-                    (((*end_time - h.time) as f32 / 1000.0) as f64 * spinner_ratio) as i32;
+                    ((end_time.wrapping_sub(h.time) as f32 / 1000.0) as f64 * spinner_ratio) as i32;
                 req = 1f32.max(req as f32 * 1.65) as i32;
                 if mods & crate::difficulty::DOUBLE_TIME != 0 {
                     req = 1.max((req as f32 * 0.75) as i32)
