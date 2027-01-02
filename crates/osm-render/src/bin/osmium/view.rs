@@ -282,6 +282,12 @@ pub fn run(a: &[String]) {
                 .any(|p| *p != osm_render::extras::hud_layout::Place::Native)
         }) {
             let _ = l;
+            // (OSM_PP=<score-pp@2x.png>: the suffix for a skin without one)
+            if let Some(i) = std::env::var_os("OSM_PP")
+                .and_then(|p| osm_assets::decode_png(&std::fs::read(p).ok()?))
+            {
+                osm_render::extras::hud_layout::set_pp_suffix(i)
+            }
             scene.set_live_pp(
                 std::fs::read(&a[2])
                     .ok()

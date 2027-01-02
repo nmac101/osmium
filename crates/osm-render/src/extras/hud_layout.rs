@@ -410,6 +410,17 @@ impl Bounds {
     }
 }
 
+/// The pp counter's suffix from osu!(lazer)'s classic skin (`score-pp@2x`), for skins without their own (stable's has none).
+pub(crate) static PP_SUFFIX: std::sync::OnceLock<crate::skinned::Sp> = std::sync::OnceLock::new();
+
+/// Set the suffix image (an @2x one).
+pub fn set_pp_suffix(img: osm_assets::Image) {
+    let _ = PP_SUFFIX.set(crate::skinned::Sp {
+        img: std::sync::Arc::new(img),
+        scale: 2,
+    });
+}
+
 /// The "Use lazer skin layouts" option (cfg `LazerSkinLayout`), read by `Layout::load`.
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 

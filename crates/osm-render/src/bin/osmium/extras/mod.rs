@@ -7,6 +7,7 @@ pub mod export;
 pub mod install_download;
 pub mod lazer_intro;
 pub mod ruleset_sounds;
+pub mod score_pp;
 pub mod skin_import;
 use super::options;
 

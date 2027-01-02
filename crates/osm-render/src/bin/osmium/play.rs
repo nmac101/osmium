@@ -1095,6 +1095,7 @@ pub(crate) fn game(
         .iter()
         .any(|p| *p != osm_render::extras::hud_layout::Place::Native)
         {
+            super::extras::score_pp::load(ctx.inst);
             scene.set_live_pp(
                 std::fs::read(map_path)
                     .ok()

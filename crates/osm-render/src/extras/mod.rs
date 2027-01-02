@@ -25,7 +25,8 @@
 //! - the options panel's "osmium! / based on <build>" block: stable's build line (`options.rs`, `Kind::Version`)
 //! - the star before each osmium!-only option's label outside the Special, Add-ons and sign-in sections (`Item::special`): only on options that are themselves extras, so none show with it off (`options.rs`)
 //! - F2 in song select picking a map at once: it rolls, like the Random button (`select.rs`)
-//! - osu!(lazer) skin layouts (`MainHUDComponents.json`) placing the HUD items, and their "Use lazer skin layouts" option: stable's placement (`hud_layout`)
+//! - osu!(lazer) skin layouts (`MainHUDComponents.json`) placing the HUD items (the pp counter's "pp" fetched from ppy's osu-resources into
+//!   `Data/lazer-ui` for skins without one; game binary, `score_pp`), and their "Use lazer skin layouts" option: stable's placement (`hud_layout`)
 //! - closing the window during the welcome sequence quitting at once: the Exit waits for the intro (`run_menu`)
 //! - importing every `.osk` in Skins/ at start-up: only opened / dropped skins import (game binary, `osm_assets::import::skins`)
 //! - storing Songs/' real folder + file count after an import pass that imported or re-read folders: stable's stored count stays, so the next launch shows

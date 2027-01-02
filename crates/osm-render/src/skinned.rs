@@ -5363,17 +5363,30 @@ impl Scene {
             .filter(|p| *p != Place::Native)
             .collect();
         if let Some(pp) = self.live_pp_at(t).filter(|_| !pp_places.is_empty()) {
-            let l = text_layout(
-                &sp.font,
-                &format!("{}{PP_CHAR}", pp as i64),
-                false,
-                sp.ini.overlap("ScoreOverlap") as f32,
-            );
+            let overlap = sp.ini.overlap("ScoreOverlap") as f32;
+            let mut l = text_layout(&sp.font, &format!("{}{PP_CHAR}", pp as i64), false, overlap);
+            // a skin without the suffix gets the one of lazer's classic skin, which only has it under the default prefix
+            if !sp.font.iter().any(|(c, _)| *c == PP_CHAR)
+                && sp.ini.font("ScorePrefix").eq_ignore_ascii_case("score")
+            {
+                if let Some(g) = hud_layout::PP_SUFFIX.get() {
+                    let x = l.1 - overlap;
+                    l.0.push((g, x));
+                    l.1 = x + (g.img.w / g.scale) as f32;
+                }
+            }
             let glyph_h = sp
                 .font
                 .iter()
                 .find(|(c, _)| *c == '0')
                 .map_or(0.0, |(_, g)| (g.img.h / g.scale) as f32);
+            // (lazer's box is as tall as its tallest glyph, the suffix here)
+            let tallest =
+                l.0.iter()
+                    .map(|(g, _)| (g.img.h / g.scale) as f32)
+                    .fold(glyph_h, f32::max);
+            let mut bounds = Bounds::new(l.1, glyph_h);
+            bounds.margin[3] = tallest - glyph_h;
             let ratio = cv.h as f32 / 480.0;
             let from = cv.cmds.len();
             hud_text_l(
@@ -5396,7 +5409,7 @@ impl Scene {
                     k: 0.625 * ratio,
                     rot: 0.0,
                 },
-                Bounds::new(l.1, glyph_h),
+                bounds,
             );
         }
         for p in self.places(sp, Hud::Sprite) {

@@ -945,6 +945,7 @@ pub fn run(a: &[String], inst: &Path) {
         .iter()
         .any(|p| *p != osm_render::extras::hud_layout::Place::Native)
         {
+            let _ = super::score_pp::load(inst).join();
             scene.set_live_pp(
                 std::fs::read(&map_path)
                     .ok()
